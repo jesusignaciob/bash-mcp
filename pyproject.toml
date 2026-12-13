@@ -1,18 +1,49 @@
 [project]
 name = "bash-mcp"
-version = "0.1.0"
-description = "WSL bash executor MCP server — exposes WSL bash as a structured tool to MiniMax Code"
-readme = "README.md"
+version = "1.0.0"
+description = "MCP server that exposes WSL bash to an AI agent as a structured tool, with a bearer-token protected transport, a server-side safety denylist and stateful sessions."
+readme = "docs/PYPI.md"
 requires-python = ">=3.10"
 license = "MIT"
 authors = [
     { name = "Jesus Becerra" }
+]
+keywords = [
+    "mcp",
+    "model-context-protocol",
+    "agent",
+    "llm",
+    "wsl",
+    "bash",
+    "shell",
+    "automation",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Build Tools",
+    "Topic :: System :: Shells",
+    "Topic :: System :: Systems Administration",
 ]
 dependencies = [
     "fastmcp==2.7.0",
     "pydantic>=2.10.6,<2.12.0",
     "tomli>=2.0; python_version < '3.11'",
 ]
+
+[project.urls]
+Homepage = "https://github.com/jesusignaciob/bash-mcp"
+Repository = "https://github.com/jesusignaciob/bash-mcp"
+Issues = "https://github.com/jesusignaciob/bash-mcp/issues"
+Changelog = "https://github.com/jesusignaciob/bash-mcp/blob/main/CHANGELOG.md"
 
 [build-system]
 requires = ["hatchling"]
