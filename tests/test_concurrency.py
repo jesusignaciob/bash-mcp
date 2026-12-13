@@ -60,27 +60,48 @@ def test_active_count_tracks():
 
 
 def test_executor_respects_limit():
-    """Real subprocess calls should be bounded by the semaphore."""
+    """Real subprocess calls should be bounded by the semaphore.
+
+    Measured by the PEAK number of workers running at the same time,
+    not by wall-clock time: a timing bound depends on the machine (a
+    loaded CI runner took 1.4s where the workstation took 0.2s) and it
+    says nothing about what the semaphore guarantees.
+    """
     _reset_limit(3)
-    started_at: list[float] = []
-    finished_at: list[float] = []
-    lock = threading.Lock()
 
-    def worker() -> None:
-        with lock:
-            started_at.append(time.monotonic())
-        exec_run("sleep 0.1")
-        with lock:
-            finished_at.append(time.monotonic())
+    # Sample the module's own counter (`concurrency.active()` counts the
+    # slots HELD), which is exactly what the semaphore promises. Counting
+    # the threads around exec_run() would also count the ones waiting
+    # for a slot.
+    peak = {"value": 0}
+    stop = threading.Event()
 
-    threads = [threading.Thread(target=worker) for _ in range(6)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=10.0)
-    # 6 calls, limit=3, each 100ms → total ~200ms minimum
-    elapsed = max(finished_at) - min(started_at)
-    assert 0.18 < elapsed < 1.0, f"expected ~200ms (limit=3, 6×100ms), got {elapsed*1000:.0f}ms"
+    def monitor() -> None:
+        while not stop.is_set():
+            peak["value"] = max(peak["value"], concurrency.active())
+            time.sleep(0.01)
+
+    watcher = threading.Thread(target=monitor, daemon=True)
+    watcher.start()
+    try:
+        threads = [
+            threading.Thread(target=lambda: exec_run("sleep 0.2")) for _ in range(6)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30.0)
+    finally:
+        stop.set()
+        watcher.join(timeout=2.0)
+
+    assert peak["value"] <= 3, (
+        f"the semaphore let {peak['value']} calls hold a slot at once (limit is 3)"
+    )
+    assert peak["value"] >= 2, (
+        f"the semaphore serialised everything (peak={peak['value']}); "
+        f"it should let a few run in parallel"
+    )
 
 
 def test_bounded_semaphore_detects_bug():

@@ -5,12 +5,21 @@ Exercises every MCP tool against the live service at 127.0.0.1:54321.
 Reports pass/fail per case with the response payload for failures.
 """
 import json
+import os
 import sys
 import time
 import urllib.request
 import urllib.error
+from pathlib import Path
 
 ENDPOINT = "http://127.0.0.1:54321/mcp/"
+
+# The repo root and the data directory of whoever runs this. Hard-coding
+# them made the smoke fail on any machine that is not the author's.
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DATA_DIR = Path(
+    os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")
+)
 
 
 def auth_headers():
@@ -203,17 +212,17 @@ def main():
           created.get("env_count") == 0)
     sid_session = created["session_id"]
 
-    # First run: cd /home/jbecerra and export FOO.
+    # First run: cd into the repo and export FOO.
     r1 = call_tool(sid, "bash_mcp_session_run", {
         "session_id": sid_session,
-        "command": "cd /home/jbecerra/projects/bash-mcp && export FOO=hot-test-value",
+        "command": f"cd {REPO_ROOT} && export FOO=hot-test-value",
     })
     check("session_run #1 exit_code is 0", r1.get("exit_code") == 0,
           f"stdout={r1.get('stdout', '')[:100]} stderr={r1.get('stderr', '')[:100]}")
     check("session_run #1 returns session_id", r1.get("session_id") == sid_session)
     check("session_run #1 cwd persisted to repo root",
-          r1.get("cwd") == "/home/jbecerra/projects/bash-mcp",
-          f"got {r1.get('cwd')!r}")
+          r1.get("cwd") == str(REPO_ROOT),
+          f"got {r1.get('cwd')!r} (expected {REPO_ROOT})")
     check("session_run #1 env_keys includes FOO",
           "FOO" in r1.get("env_keys", []),
           f"env_keys={r1.get('env_keys', [])}")
@@ -227,8 +236,8 @@ def main():
     })
     check("session_run #2 exit_code is 0", r2.get("exit_code") == 0)
     check("session_run #2 cwd is STILL persisted",
-          r2.get("cwd") == "/home/jbecerra/projects/bash-mcp",
-          f"got {r2.get('cwd')!r}")
+          r2.get("cwd") == str(REPO_ROOT),
+          f"got {r2.get('cwd')!r} (expected {REPO_ROOT})")
     stdout2 = (r2.get("stdout") or "").strip()
     lines2 = stdout2.splitlines()
     check("session_run #2 pwd output is the repo path",
@@ -374,8 +383,9 @@ def main():
     # ============================================================
     section("bash_which + bash_list_binaries")
     # ============================================================
-    r = call_tool(sid, "bash_which", {"name": "rg"})
-    check("bash_which(rg) returns exists=true",
+    # python3 is always present; ripgrep is not.
+    r = call_tool(sid, "bash_which", {"name": "python3"})
+    check("bash_which(python3) returns exists=true",
           r.get("exists") is True, f"got {r}")
 
     r = call_tool(sid, "bash_which", {"name": "definitely-not-a-binary-xyz"})
@@ -425,7 +435,7 @@ def main():
     # ============================================================
     # Read the audit log directly (we are inside WSL).
     import json as _json
-    audit_path = "/home/jbecerra/.local/share/bash-mcp/audit.jsonl"
+    audit_path = str(DATA_DIR / "bash-mcp" / "audit.jsonl")
     recent_lines = []
     try:
         with open(audit_path, "r", encoding="utf-8") as _f:
