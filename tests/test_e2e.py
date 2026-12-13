@@ -28,7 +28,7 @@ import httpx
 import pytest
 
 from bash_mcp import __version__
-from tests.live_server import ENDPOINT
+from tests.live_server import ENDPOINT, auth_headers
 
 # Marks the whole module as requiring a live server. The decision to run
 # or skip is taken by the `live_server` fixture (tests/conftest.py), not
@@ -43,7 +43,8 @@ def _mcp_session() -> tuple[str, str]:
         r = c.post(
             ENDPOINT,
             headers={"Content-Type": "application/json",
-                     "Accept": "application/json, text/event-stream"},
+                     "Accept": "application/json, text/event-stream",
+                     **auth_headers()},
             json={
                 "jsonrpc": "2.0", "id": 1, "method": "initialize",
                 "params": {"protocolVersion": "2024-11-05",
@@ -59,7 +60,8 @@ def _mcp_session() -> tuple[str, str]:
             ENDPOINT,
             headers={"Content-Type": "application/json",
                      "Accept": "application/json, text/event-stream",
-                     "Mcp-Session-Id": sid},
+                     "Mcp-Session-Id": sid,
+                     **auth_headers()},
             json={"jsonrpc": "2.0", "method": "notifications/initialized"},
         )
         return sid, ENDPOINT
@@ -72,7 +74,8 @@ def _call_tool(sid: str, name: str, arguments: dict | None = None) -> dict:
             ENDPOINT,
             headers={"Content-Type": "application/json",
                      "Accept": "application/json, text/event-stream",
-                     "Mcp-Session-Id": sid},
+                     "Mcp-Session-Id": sid,
+                     **auth_headers()},
             json={
                 "jsonrpc": "2.0", "id": 99,
                 "method": "tools/call",
@@ -97,7 +100,8 @@ def test_tools_list(sid: str) -> None:
             ENDPOINT,
             headers={"Content-Type": "application/json",
                      "Accept": "application/json, text/event-stream",
-                     "Mcp-Session-Id": sid},
+                     "Mcp-Session-Id": sid,
+                     **auth_headers()},
             json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         )
         assert r.status_code == 200
@@ -635,3 +639,39 @@ def test_shared_env_is_live_e2e(sid: str) -> None:
     _call_tool(sid, "bash_mcp_env_delete", {"name": "e2e-api"})
     _call_tool(sid, "bash_mcp_session_destroy", {"session_id": session})
     _call_tool(sid, "bash_mcp_session_destroy", {"session_id": plain})
+
+
+def test_server_answers_during_a_long_tool_call(sid: str) -> None:
+    """A slow command must not block the rest of the server (v1.0).
+
+    FastMCP 2.7 called synchronous tool bodies on the event loop, so one
+    long command froze every other request — including the status tool
+    and the calls of other sessions. The tools are now offloaded to a
+    worker thread, so the server keeps answering while a command runs.
+    """
+    import threading
+    import time
+
+    def slow_call() -> None:
+        try:
+            _call_tool(
+                sid, "bash_run_command", {"command": "sleep 3", "timeout_ms": 20000}
+            )
+        except Exception:
+            pass  # the assertion below is about the latency, not the result
+
+    worker = threading.Thread(target=slow_call, daemon=True)
+    worker.start()
+    time.sleep(0.6)
+
+    started = time.time()
+    out = _call_tool(sid, "bash_mcp_status")
+    elapsed = time.time() - started
+
+    worker.join(timeout=30)
+
+    assert out.get("service") == "active", out
+    assert elapsed < 1.5, (
+        f"the status tool took {elapsed:.2f}s while another tool call was "
+        f"running — the server is still blocking on the event loop"
+    )

@@ -138,13 +138,13 @@
 <header>
   <span class="eyebrow">bash-mcp</span>
   <h1>Architecture</h1>
-  <span class="tag">v0.10.0 · mermaid source of truth</span>
+  <span class="tag">v1.0.0 · mermaid source of truth</span>
 </header>
 <main>
   <div class="diagram">
     <pre class="mermaid">flowchart TB
 
-%% bash-mcp — architecture (v0.9.0)
+%% bash-mcp — architecture (v1.0.0)
 %% ---
 %% Source of truth for the architecture diagram.
 %% Rendered to architecture.html by: uv run python infra/scripts/build-architecture.py
@@ -158,13 +158,14 @@
   subgraph win["Windows · host"]
     direction LR
     ide["MCP clients&lt;br/&gt;MiniMax Code · Cursor · OpenCode"]
-    hook["PreToolUse hook&lt;br/&gt;bash-mcp-redirect.js"]
-    task["Windows Scheduled Task&lt;br/&gt;BashMcp-WSL-Bootstrap"]
+    hook["PreToolUse hook&lt;br/&gt;bash-mcp-redirect.js&lt;br/&gt;&lt;i&gt;advisory, not a security control&lt;/i&gt;"]
+    task["Scheduled Task&lt;br/&gt;SemanticMemory-WSL-Bootstrap&lt;br/&gt;&lt;i&gt;starts bash-mcp too&lt;/i&gt;"]
   end
 
   subgraph wsl["WSL · bash-mcp server"]
     direction TB
-    tools["server.py&lt;br/&gt;12 MCP tools"]
+    authz["auth.py&lt;br/&gt;bearer token · 127.0.0.1&lt;br/&gt;&lt;i&gt;401 without the header&lt;/i&gt;"]
+    tools["server.py&lt;br/&gt;17 tools · bodies in a worker thread"]
     guard["safety.py + project_allowlist.py&lt;br/&gt;HARD/SOFT denylist · .bash-mcp.toml"]
     exec["executor.py + concurrency.py&lt;br/&gt;timeout · truncate · cwd allowlist · max 8"]
     sess["sessions.py&lt;br/&gt;cwd + env per session"]
@@ -172,18 +173,20 @@
 
   subgraph disk["WSL · disk state"]
     direction LR
-    db[("sessions.db&lt;br/&gt;SQLite")]
-    log[("audit.jsonl&lt;br/&gt;rotation · gzip")]
+    db[("sessions.db&lt;br/&gt;SQLite · sessions + shared envs")]
+    log[("audit.jsonl&lt;br/&gt;rotation · gzip · keys only")]
+    tok[("auth_token&lt;br/&gt;0600")]
   end
 
   launcher["launcher.sh&lt;br/&gt;screen session · port 54321"]
   bash["bash -lc&lt;br/&gt;child process"]
 
-  ide --&gt;|"MCP streamable-http"| tools
+  ide --&gt;|"MCP streamable-http&lt;br/&gt;Authorization: Bearer"| authz
   hook -.-&gt;|"blocks wsl calls from PowerShell"| ide
   task -.-&gt;|"logon +60s"| launcher
   launcher --&gt; tools
 
+  authz --&gt; tools
   tools --&gt; guard
   guard --&gt; exec
   exec --&gt; bash
@@ -191,6 +194,7 @@
   tools --&gt; sess
   sess --&gt; db
   tools --&gt; log
+  authz --&gt; tok
 
   classDef client fill:#ffffff,stroke:#3b6fd4,color:#1f2937,stroke-width:1.5px
   classDef focal fill:#eaf0fd,stroke:#3b6fd4,color:#1f2937,stroke-width:1.5px
@@ -200,10 +204,10 @@
   classDef external fill:#f8fafc,stroke:#cbd5e1,color:#64748b,stroke-dasharray:5 3
 
   class ide,hook client
-  class tools focal
+  class authz,tools focal
   class exec,sess,launcher,bash module
   class guard guardrail
-  class db,log store
+  class db,log,tok store
   class task external
 
   style win fill:#fbfcfd,stroke:#d8dee9,stroke-width:1px,color:#475569
@@ -252,7 +256,7 @@
     <summary>View Mermaid source</summary>
     <pre class="src">flowchart TB
 
-%% bash-mcp — architecture (v0.9.0)
+%% bash-mcp — architecture (v1.0.0)
 %% ---
 %% Source of truth for the architecture diagram.
 %% Rendered to architecture.html by: uv run python infra/scripts/build-architecture.py
@@ -266,13 +270,14 @@
   subgraph win["Windows · host"]
     direction LR
     ide["MCP clients&lt;br/&gt;MiniMax Code · Cursor · OpenCode"]
-    hook["PreToolUse hook&lt;br/&gt;bash-mcp-redirect.js"]
-    task["Windows Scheduled Task&lt;br/&gt;BashMcp-WSL-Bootstrap"]
+    hook["PreToolUse hook&lt;br/&gt;bash-mcp-redirect.js&lt;br/&gt;&lt;i&gt;advisory, not a security control&lt;/i&gt;"]
+    task["Scheduled Task&lt;br/&gt;SemanticMemory-WSL-Bootstrap&lt;br/&gt;&lt;i&gt;starts bash-mcp too&lt;/i&gt;"]
   end
 
   subgraph wsl["WSL · bash-mcp server"]
     direction TB
-    tools["server.py&lt;br/&gt;12 MCP tools"]
+    authz["auth.py&lt;br/&gt;bearer token · 127.0.0.1&lt;br/&gt;&lt;i&gt;401 without the header&lt;/i&gt;"]
+    tools["server.py&lt;br/&gt;17 tools · bodies in a worker thread"]
     guard["safety.py + project_allowlist.py&lt;br/&gt;HARD/SOFT denylist · .bash-mcp.toml"]
     exec["executor.py + concurrency.py&lt;br/&gt;timeout · truncate · cwd allowlist · max 8"]
     sess["sessions.py&lt;br/&gt;cwd + env per session"]
@@ -280,18 +285,20 @@
 
   subgraph disk["WSL · disk state"]
     direction LR
-    db[("sessions.db&lt;br/&gt;SQLite")]
-    log[("audit.jsonl&lt;br/&gt;rotation · gzip")]
+    db[("sessions.db&lt;br/&gt;SQLite · sessions + shared envs")]
+    log[("audit.jsonl&lt;br/&gt;rotation · gzip · keys only")]
+    tok[("auth_token&lt;br/&gt;0600")]
   end
 
   launcher["launcher.sh&lt;br/&gt;screen session · port 54321"]
   bash["bash -lc&lt;br/&gt;child process"]
 
-  ide --&gt;|"MCP streamable-http"| tools
+  ide --&gt;|"MCP streamable-http&lt;br/&gt;Authorization: Bearer"| authz
   hook -.-&gt;|"blocks wsl calls from PowerShell"| ide
   task -.-&gt;|"logon +60s"| launcher
   launcher --&gt; tools
 
+  authz --&gt; tools
   tools --&gt; guard
   guard --&gt; exec
   exec --&gt; bash
@@ -299,6 +306,7 @@
   tools --&gt; sess
   sess --&gt; db
   tools --&gt; log
+  authz --&gt; tok
 
   classDef client fill:#ffffff,stroke:#3b6fd4,color:#1f2937,stroke-width:1.5px
   classDef focal fill:#eaf0fd,stroke:#3b6fd4,color:#1f2937,stroke-width:1.5px
@@ -308,10 +316,10 @@
   classDef external fill:#f8fafc,stroke:#cbd5e1,color:#64748b,stroke-dasharray:5 3
 
   class ide,hook client
-  class tools focal
+  class authz,tools focal
   class exec,sess,launcher,bash module
   class guard guardrail
-  class db,log store
+  class db,log,tok store
   class task external
 
   style win fill:#fbfcfd,stroke:#d8dee9,stroke-width:1px,color:#475569
@@ -326,7 +334,7 @@
   The <code>.mermaid</code> file is the source of truth; this page is its render.
 </footer>
 <script>
-  const SRC = "flowchart TB\n\n%% bash-mcp \u2014 architecture (v0.9.0)\n%% ---\n%% Source of truth for the architecture diagram.\n%% Rendered to architecture.html by: uv run python infra/scripts/build-architecture.py\n%% ---\n%% NOTE: the `flowchart TB` declaration must come FIRST \u2014 mermaid 11 rejects a\n%% file that opens with `%%` comment lines (\"Syntax error in text\"), and a bare\n%% `%%` line with no text after it is parsed as a node.\n%% ---\n%% Reading order: top = who calls, bottom = what it touches.\n\n  subgraph win[\"Windows \u00b7 host\"]\n    direction LR\n    ide[\"MCP clients<br/>MiniMax Code \u00b7 Cursor \u00b7 OpenCode\"]\n    hook[\"PreToolUse hook<br/>bash-mcp-redirect.js\"]\n    task[\"Windows Scheduled Task<br/>BashMcp-WSL-Bootstrap\"]\n  end\n\n  subgraph wsl[\"WSL \u00b7 bash-mcp server\"]\n    direction TB\n    tools[\"server.py<br/>12 MCP tools\"]\n    guard[\"safety.py + project_allowlist.py<br/>HARD/SOFT denylist \u00b7 .bash-mcp.toml\"]\n    exec[\"executor.py + concurrency.py<br/>timeout \u00b7 truncate \u00b7 cwd allowlist \u00b7 max 8\"]\n    sess[\"sessions.py<br/>cwd + env per session\"]\n  end\n\n  subgraph disk[\"WSL \u00b7 disk state\"]\n    direction LR\n    db[(\"sessions.db<br/>SQLite\")]\n    log[(\"audit.jsonl<br/>rotation \u00b7 gzip\")]\n  end\n\n  launcher[\"launcher.sh<br/>screen session \u00b7 port 54321\"]\n  bash[\"bash -lc<br/>child process\"]\n\n  ide -->|\"MCP streamable-http\"| tools\n  hook -.->|\"blocks wsl calls from PowerShell\"| ide\n  task -.->|\"logon +60s\"| launcher\n  launcher --> tools\n\n  tools --> guard\n  guard --> exec\n  exec --> bash\n\n  tools --> sess\n  sess --> db\n  tools --> log\n\n  classDef client fill:#ffffff,stroke:#3b6fd4,color:#1f2937,stroke-width:1.5px\n  classDef focal fill:#eaf0fd,stroke:#3b6fd4,color:#1f2937,stroke-width:1.5px\n  classDef module fill:#ffffff,stroke:#94a3b8,color:#334155\n  classDef guardrail fill:#fdf6e8,stroke:#d97706,color:#334155\n  classDef store fill:#f1f5f9,stroke:#94a3b8,color:#334155\n  classDef external fill:#f8fafc,stroke:#cbd5e1,color:#64748b,stroke-dasharray:5 3\n\n  class ide,hook client\n  class tools focal\n  class exec,sess,launcher,bash module\n  class guard guardrail\n  class db,log store\n  class task external\n\n  style win fill:#fbfcfd,stroke:#d8dee9,stroke-width:1px,color:#475569\n  style wsl fill:#f7f9fc,stroke:#c9d6f5,stroke-width:1px,color:#334155\n  style disk fill:#fbfcfd,stroke:#d8dee9,stroke-width:1px,color:#475569\n";
+  const SRC = "flowchart TB\n\n%% bash-mcp \u2014 architecture (v1.0.0)\n%% ---\n%% Source of truth for the architecture diagram.\n%% Rendered to architecture.html by: uv run python infra/scripts/build-architecture.py\n%% ---\n%% NOTE: the `flowchart TB` declaration must come FIRST \u2014 mermaid 11 rejects a\n%% file that opens with `%%` comment lines (\"Syntax error in text\"), and a bare\n%% `%%` line with no text after it is parsed as a node.\n%% ---\n%% Reading order: top = who calls, bottom = what it touches.\n\n  subgraph win[\"Windows \u00b7 host\"]\n    direction LR\n    ide[\"MCP clients<br/>MiniMax Code \u00b7 Cursor \u00b7 OpenCode\"]\n    hook[\"PreToolUse hook<br/>bash-mcp-redirect.js<br/><i>advisory, not a security control</i>\"]\n    task[\"Scheduled Task<br/>SemanticMemory-WSL-Bootstrap<br/><i>starts bash-mcp too</i>\"]\n  end\n\n  subgraph wsl[\"WSL \u00b7 bash-mcp server\"]\n    direction TB\n    authz[\"auth.py<br/>bearer token \u00b7 127.0.0.1<br/><i>401 without the header</i>\"]\n    tools[\"server.py<br/>17 tools \u00b7 bodies in a worker thread\"]\n    guard[\"safety.py + project_allowlist.py<br/>HARD/SOFT denylist \u00b7 .bash-mcp.toml\"]\n    exec[\"executor.py + concurrency.py<br/>timeout \u00b7 truncate \u00b7 cwd allowlist \u00b7 max 8\"]\n    sess[\"sessions.py<br/>cwd + env per session\"]\n  end\n\n  subgraph disk[\"WSL \u00b7 disk state\"]\n    direction LR\n    db[(\"sessions.db<br/>SQLite \u00b7 sessions + shared envs\")]\n    log[(\"audit.jsonl<br/>rotation \u00b7 gzip \u00b7 keys only\")]\n    tok[(\"auth_token<br/>0600\")]\n  end\n\n  launcher[\"launcher.sh<br/>screen session \u00b7 port 54321\"]\n  bash[\"bash -lc<br/>child process\"]\n\n  ide -->|\"MCP streamable-http<br/>Authorization: Bearer\"| authz\n  hook -.->|\"blocks wsl calls from PowerShell\"| ide\n  task -.->|\"logon +60s\"| launcher\n  launcher --> tools\n\n  authz --> tools\n  tools --> guard\n  guard --> exec\n  exec --> bash\n\n  tools --> sess\n  sess --> db\n  tools --> log\n  authz --> tok\n\n  classDef client fill:#ffffff,stroke:#3b6fd4,color:#1f2937,stroke-width:1.5px\n  classDef focal fill:#eaf0fd,stroke:#3b6fd4,color:#1f2937,stroke-width:1.5px\n  classDef module fill:#ffffff,stroke:#94a3b8,color:#334155\n  classDef guardrail fill:#fdf6e8,stroke:#d97706,color:#334155\n  classDef store fill:#f1f5f9,stroke:#94a3b8,color:#334155\n  classDef external fill:#f8fafc,stroke:#cbd5e1,color:#64748b,stroke-dasharray:5 3\n\n  class ide,hook client\n  class authz,tools focal\n  class exec,sess,launcher,bash module\n  class guard guardrail\n  class db,log,tok store\n  class task external\n\n  style win fill:#fbfcfd,stroke:#d8dee9,stroke-width:1px,color:#475569\n  style wsl fill:#f7f9fc,stroke:#c9d6f5,stroke-width:1px,color:#334155\n  style disk fill:#fbfcfd,stroke:#d8dee9,stroke-width:1px,color:#475569\n";
   document.getElementById("copy").addEventListener("click", async () => {
     try { await navigator.clipboard.writeText(SRC); } catch (e) {}
   });

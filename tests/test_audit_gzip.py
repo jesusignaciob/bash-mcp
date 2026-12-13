@@ -212,8 +212,8 @@ def test_gzip_backup_paths_prefers_gz_over_plaintext(temp_audit_dir):
 
 def test_gzip_status_reports_gzip_threshold_bytes():
     """The status tool surfaces the configured threshold."""
-    from bash_mcp import server
-    out = server.mcp._tool_manager._tools["bash_mcp_status"].fn()
+    from tests.tool_caller import tool_fn
+    out = tool_fn("bash_mcp_status")()
     assert "gzip_threshold_bytes" in out["audit"]
     assert "gzip_enabled" in out["audit"]
     assert isinstance(out["audit"]["gzip_threshold_bytes"], int)
@@ -221,8 +221,8 @@ def test_gzip_status_reports_gzip_threshold_bytes():
 
 def test_gzip_status_gzip_enabled_field(monkeypatch):
     """gzip_enabled flag reflects env config."""
-    from bash_mcp import server
-    _status = server.mcp._tool_manager._tools["bash_mcp_status"].fn
+    from tests.tool_caller import tool_fn
+    _status = tool_fn("bash_mcp_status")
     monkeypatch.setattr(audit, "GZIP_THRESHOLD_BYTES", 0)
     out = _status()
     assert out["audit"]["gzip_enabled"] is False

@@ -13,9 +13,10 @@ from bash_mcp.safety import REJECT_PATTERNS, DANGEROUS_PATTERNS
 
 
 def _call(name: str):
-    """Dig out the underlying callable for a FastMCP-registered tool."""
-    tool = server.mcp._tool_manager._tools[name]
-    return tool.fn
+    """The callable behind a FastMCP-registered tool (awaiting its body)."""
+    from tests.tool_caller import tool_fn
+
+    return tool_fn(name)
 
 
 _classify = _call("bash_mcp_classify")

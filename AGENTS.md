@@ -429,3 +429,47 @@ file is present.
 - `tests/test_shared_env.py` (16) — binding, live layering, lifecycle.
 - `tests/test_session_tools.py` (24) — the tools, the error envelopes, the
   audit entries and the live layering through the real tool.
+
+## v1.0 (added 2026-12-13)
+
+### What shipped
+
+- **Bearer-token authentication.** `src/bash_mcp/auth.py` + an ASGI
+  middleware. The token is generated on the first start, stored 0600 in
+  `~/.local/share/bash-mcp/auth_token`; `BASH_MCP_AUTH_TOKEN` wins. The
+  comparison is constant-time. The endpoint never runs unauthenticated.
+- **Loopback by default.** The server binds `127.0.0.1`; the client URL is
+  `http://127.0.0.1:54321/mcp/`. The WSL IP is out of the picture, so
+  `update-ip.sh` became `update-client.sh`.
+- **The tool bodies run in a worker thread** (`anyio.to_thread`), so a long
+  command no longer freezes the event loop. `BASH_MCP_TOOL_OFFLOAD=0` is the
+  escape hatch.
+- **CI** (`.github/workflows/ci.yml`): unit + e2e against a live server, the
+  smoke run and the diagram freshness check, on Python 3.10 and 3.12.
+- **`docs/THREAT-MODEL.md`**: STRIDE, trust boundaries, residual risks.
+- **The API is frozen for 1.x**: tool names, arguments, return shapes and
+  error codes.
+
+### Design rules
+
+- **The token is never printed.** The server logs the *path* where it
+  lives, not its value. `bash_mcp_status` reports `token_source`
+  (`env` / `file`), never the token.
+- **Shared-environment values are write-only.** They are applied to the
+  commands; the responses and the audit log carry key names only.
+- **The tool bodies are async.** `FunctionTool.fn` returns a coroutine;
+  the synchronous unit tests go through `tests/tool_caller.py`.
+- **The offload keeps the loop free, but the transport serialises per
+  session.** Parallel tool calls on the *same* MCP session queue (and can
+  stall the client); parallel calls across *different* sessions run
+  concurrently (measured: 2.02 s for three 2-second commands). Document it;
+  do not promise more.
+- **The denylist is the server-side floor; the PreToolUse hook is
+  advisory.** A modified client ignores the hook — never treat it as a
+  security control.
+
+### Test layout
+
+- `tests/test_auth.py` (13) — token and middleware.
+- `tests/tool_caller.py` — the sync bridge for the async tools.
+- `tests/test_e2e.py` gained the concurrency case.

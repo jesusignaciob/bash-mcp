@@ -8,6 +8,7 @@ v0.2   — cwd allowlist (executor.py), error hints (make_error_response),
 """
 
 import argparse
+import functools
 import os
 import platform
 import shutil
@@ -16,9 +17,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+import anyio.to_thread
 from fastmcp import FastMCP
+from starlette.middleware import Middleware
 
-from bash_mcp import __version__, audit, session_store, sessions
+from bash_mcp import __version__, audit, auth, session_store, sessions
 from bash_mcp.sessions import (
     MAX_SESSION_NAME_LEN,
     MAX_SHARED_ENVS,
@@ -48,6 +51,40 @@ from bash_mcp.executor import (
 from bash_mcp.safety import Class, Classification, classify  # classify is also exposed as a tool
 
 mcp = FastMCP("bash-mcp")
+
+# v1.0: the tool bodies run in a worker thread so a long command cannot
+# freeze the event loop. Set BASH_MCP_TOOL_OFFLOAD=0 to go back to the
+# old behaviour (everything on the event loop).
+TOOL_OFFLOAD = os.environ.get("BASH_MCP_TOOL_OFFLOAD", "1").strip().lower() not in {
+    "0",
+    "false",
+    "off",
+}
+
+
+def _offloaded(fn):
+    """Run a tool body in a worker thread so the event loop stays free.
+
+    FastMCP 2.7 calls a synchronous tool function directly on the event
+    loop: one long command (a build, a test run) froze every other
+    request — even the status tool and the calls of other sessions.
+    Offloading the body to a worker thread keeps the server responsive
+    and lets the executor's concurrency cap mean what it says.
+
+    `functools.wraps` keeps the original signature, so the tool schema
+    FastMCP generates is unchanged.
+    """
+
+    @functools.wraps(fn)
+    async def wrapper(*args, **kwargs):
+        if not TOOL_OFFLOAD:
+            # Safety valve: run the body on the event loop, the way
+            # FastMCP 2.7 did before v1.0. The server then serialises
+            # everything, but no request is ever lost.
+            return fn(*args, **kwargs)
+        return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
+
+    return wrapper
 
 # Fallback for `_registered_tool_names()` — only used if FastMCP's private
 # tool manager is no longer reachable.
@@ -154,12 +191,14 @@ def _hint_for_invalid_cwd(cwd_attempted: str) -> str:
 
 
 @mcp.tool
+@_offloaded
 def echo(message: str) -> str:
     """Echo a message back. Smoke-test tool."""
     return message
 
 
 @mcp.tool
+@_offloaded
 def bash_run_command(
     command: str,
     cwd: str | None = None,
@@ -306,6 +345,7 @@ def bash_run_command(
 
 
 @mcp.tool
+@_offloaded
 def bash_check_env() -> dict[str, Any]:
     """Return OS / shell / tooling environment info.
 
@@ -362,6 +402,7 @@ def bash_check_env() -> dict[str, Any]:
 
 
 @mcp.tool
+@_offloaded
 def bash_list_binaries() -> list[dict[str, Any]]:
     """List well-known binaries and whether each is installed.
 
@@ -374,6 +415,7 @@ def bash_list_binaries() -> list[dict[str, Any]]:
 
 
 @mcp.tool
+@_offloaded
 def bash_which(name: str) -> dict[str, Any]:
     """Resolve a specific binary by name.
 
@@ -404,6 +446,7 @@ def _registered_tool_names() -> list[str]:
 
 
 @mcp.tool
+@_offloaded
 def bash_mcp_status() -> dict[str, Any]:
     """Return health/stats for the bash-mcp service.
 
@@ -479,6 +522,16 @@ def bash_mcp_status() -> dict[str, Any]:
             "pid": pid,
             "rss_bytes": rss_bytes,
         },
+        "auth": {
+            "required": True,
+            "token_path": str(auth.token_path()),
+            "token_source": (
+                "env"
+                if os.environ.get(auth.TOKEN_ENV, "").strip()
+                else "file"
+            ),
+            "bind_host": os.environ.get("FASTMCP_SERVER_HOST", "127.0.0.1"),
+        },
         "shared_envs": {
             "count": len(shared_envs),
             "names": [e["name"] for e in shared_envs],
@@ -492,6 +545,7 @@ def bash_mcp_status() -> dict[str, Any]:
 
 
 @mcp.tool
+@_offloaded
 def bash_mcp_session_fork(
     session_id: str,
     name: str | None = None,
@@ -575,6 +629,7 @@ def bash_mcp_session_fork(
 
 
 @mcp.tool
+@_offloaded
 def bash_mcp_env_share(
     name: str,
     vars: dict[str, str],
@@ -680,6 +735,7 @@ def bash_mcp_env_share(
 
 
 @mcp.tool
+@_offloaded
 def bash_mcp_env_list() -> dict[str, Any]:
     """List the shared environments and the sessions subscribed to them.
 
@@ -699,6 +755,7 @@ def bash_mcp_env_list() -> dict[str, Any]:
 
 
 @mcp.tool
+@_offloaded
 def bash_mcp_env_delete(name: str) -> dict[str, Any]:
     """Delete a shared environment and unsubscribe the sessions using it.
 
@@ -742,6 +799,7 @@ def bash_mcp_env_delete(name: str) -> dict[str, Any]:
 
 
 @mcp.tool
+@_offloaded
 def bash_mcp_session_bind_env(
     session_id: str,
     env_name: str | None = None,
@@ -835,6 +893,7 @@ def _hint_for_class(cls_value: str, dangerous: bool) -> str:
 
 
 @mcp.tool
+@_offloaded
 def bash_mcp_classify(command: str) -> dict[str, Any]:
     """Classify a command string against the bash-mcp denylist.
 
@@ -887,6 +946,7 @@ def bash_mcp_classify(command: str) -> dict[str, Any]:
 
 
 @mcp.tool
+@_offloaded
 def bash_mcp_session_create(
     name: str | None = None,
     cwd: str | None = None,
@@ -956,6 +1016,7 @@ def bash_mcp_session_create(
 
 
 @mcp.tool
+@_offloaded
 def bash_mcp_session_run(
     session_id: str,
     command: str,
@@ -1148,6 +1209,7 @@ def bash_mcp_session_run(
 
 
 @mcp.tool
+@_offloaded
 def bash_mcp_session_destroy(session_id: str) -> dict[str, Any]:
     """Destroy a session and free its memory.
 
@@ -1189,6 +1251,7 @@ def bash_mcp_session_destroy(session_id: str) -> dict[str, Any]:
 
 
 @mcp.tool
+@_offloaded
 def bash_mcp_session_list() -> dict[str, Any]:
     """List active sessions (id, name, cwd, last_used_at, env_count).
 
@@ -1203,6 +1266,7 @@ def bash_mcp_session_list() -> dict[str, Any]:
 
 
 @mcp.tool
+@_offloaded
 def bash_mcp_audit_read(
     backup_index: int = 0,
     max_entries: int = 1000,
@@ -1298,7 +1362,10 @@ def main() -> None:
     )
     parser.add_argument(
         "--host",
-        default=os.environ.get("FASTMCP_SERVER_HOST", "0.0.0.0"),
+        # Loopback by default: the endpoint executes shell commands, so it
+        # must not be reachable from the network. Override with
+        # FASTMCP_SERVER_HOST only if you know what you are exposing.
+        default=os.environ.get("FASTMCP_SERVER_HOST", "127.0.0.1"),
     )
     parser.add_argument(
         "--port",
@@ -1306,10 +1373,36 @@ def main() -> None:
         default=int(os.environ.get("FASTMCP_SERVER_PORT", "54321")),
     )
     args = parser.parse_args()
-
     _bootstrap()
 
-    mcp.run(transport=args.transport, host=args.host, port=args.port)
+    run_kwargs: dict[str, Any] = {}
+    if args.transport in ("streamable-http", "sse"):
+        # The HTTP transports need a bearer token: anything that can reach
+        # the port must prove it knows it.
+        token = auth.ensure_token()
+        run_kwargs["middleware"] = [
+            Middleware(auth.BearerTokenMiddleware, token=token)
+        ]
+        source = (
+            auth.TOKEN_ENV
+            if os.environ.get(auth.TOKEN_ENV, "").strip()
+            else str(auth.token_path())
+        )
+        print(
+            f"[bash-mcp auth] bearer token required (from {source}). "
+            f"Clients must send 'Authorization: Bearer <token>'.",
+            file=sys.stderr,
+        )
+
+    if args.transport == "stdio":
+        mcp.run(transport=args.transport)
+    else:
+        mcp.run(
+            transport=args.transport,
+            host=args.host,
+            port=args.port,
+            **run_kwargs,
+        )
 
 
 if __name__ == "__main__":

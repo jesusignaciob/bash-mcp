@@ -8,7 +8,8 @@
 #   - PreToolUse hook     → /mnt/c/Users/jesus/.minimax/agents/mavis/hooks/bash-mcp-redirect.md
 #   - Skill               → /mnt/c/Users/jesus/.minimax/skills/bash-mcp/{SKILL.md,_meta.json}
 #                         (and the legacy /mnt/c/Users/jesus/.mavis/skills/bash-mcp/)
-#   - mcp.json entry      → /mnt/c/Users/jesus/.minimax/mcp/mcp.json (idempotent overwrite of bash-mcp)
+#   - mcp.json entry      → /mnt/c/Users/jesus/.minimax/mcp/mcp.json (idempotent overwrite of bash-mcp,
+#                          with the loopback URL and the bearer token)
 #   - Agent prompt rule   → mavis agent "mavis" (manual apply, see step [5/5])
 #
 # Flags:
@@ -103,47 +104,62 @@ run_or_print "cp"     cp -f "$INFRA/skills/bash-mcp/_meta.json" "$LEGACY_SKILL_D
 # 4. mcp.json entry (idempotent overwrite of bash-mcp only)
 echo ""
 echo "[4/5] mcp.json entry"
-WSL_IP=$(hostname -I | awk '{print $1}')
 MCP_JSON="$WSL_USER_HOME/.minimax/mcp/mcp.json"
+ENDPOINT="http://127.0.0.1:54321/mcp/"
 if [ "$DRY_RUN" = "1" ]; then
     echo "  [DRY-RUN] would edit: $MCP_JSON"
-    echo "  [DRY-RUN] would set: bash-mcp.url = http://${WSL_IP}:54321/mcp/"
+    echo "  [DRY-RUN] would set: bash-mcp.url = $ENDPOINT"
+    echo "  [DRY-RUN] would set: the Authorization header from the bearer token"
 else
+    # The bearer token (v1.0): generated on the first run and stored 0600 in
+    # the data directory. BASH_MCP_AUTH_TOKEN wins when it is set.
+    BASH_MCP_TOKEN=$(cd "$REPO_ROOT" && .venv/bin/python -c '
+import sys
+sys.path.insert(0, "src")
+from bash_mcp import auth
+print(auth.ensure_token())
+')
     # Pass values via env vars (heredoc-to-stdin does not expand bash variables
     # when piped to `python3 -`, so we cannot rely on heredoc substitution here).
-    BASH_MCP_MCP_JSON="$MCP_JSON" BASH_MCP_WSL_IP="$WSL_IP" python3 -c '
+    BASH_MCP_MCP_JSON="$MCP_JSON" BASH_MCP_ENDPOINT="$ENDPOINT" \
+    BASH_MCP_TOKEN="$BASH_MCP_TOKEN" python3 -c '
 import json, os
 from pathlib import Path
 mcp_path = Path(os.environ["BASH_MCP_MCP_JSON"])
-wsl_ip = os.environ["BASH_MCP_WSL_IP"]
+endpoint = os.environ["BASH_MCP_ENDPOINT"]
+token = os.environ["BASH_MCP_TOKEN"]
 if not mcp_path.exists():
     print(f"  ! {mcp_path} does not exist — skipping (create it manually first)")
 else:
     cfg = json.loads(mcp_path.read_text(encoding="utf-8"))
     desc = (
         "WSL bash executor \u2014 REQUIRED for any WSL command. "
-        "Tools (v0.8.0): bash_run_command, bash_check_env, bash_list_binaries, "
+        "Tools (v0.11.0, 17): bash_run_command, bash_check_env, bash_list_binaries, "
         "bash_which, bash_mcp_status, bash_mcp_classify, bash_mcp_audit_read, "
         "bash_mcp_session_create, bash_mcp_session_run, bash_mcp_session_destroy, "
-        "bash_mcp_session_list. "
+        "bash_mcp_session_list, bash_mcp_session_fork, bash_mcp_env_share, "
+        "bash_mcp_env_list, bash_mcp_env_delete, bash_mcp_session_bind_env. "
         "DO NOT use `wsl -d ... -- bash -c \"...\"` from PowerShell \u2014 that path has "
         "quoting, UTF-16, and PATH bugs. Instead, call bash_run_command({command: \"...\"}). "
         "Safety: denylist (HARD + SOFT) + timeouts + output cap + audit log; "
         "pass dangerous=true to bypass the SOFT denylist (HARD cannot be bypassed). "
+        "Sessions: server-side cwd + env, persisted to disk and restored on boot; "
+        "shared environments propagate live. "
+        "The endpoint requires a bearer token (Authorization header)."
     )
     servers = cfg.setdefault("mcpServers", {})
     servers["bash-mcp"] = {
-        "url": f"http://{wsl_ip}:54321/mcp/",
+        "url": endpoint,
         "type": "streamable-http",
         "enabled": True,
         "configured": True,
+        "headers": {"Authorization": f"Bearer {token}"},
         "description": desc,
     }
     mcp_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(f"  -> bash-mcp entry written (url: http://{wsl_ip}:54321/mcp/)")
+    print(f"  -> bash-mcp entry written (url: {endpoint}, bearer token in the headers)")
 '
 fi
-
 
 
 # 5. Agent system_prompt addendum (info-only step — see NOTES)
@@ -206,14 +222,20 @@ echo ""
 cat <<MCEOF
   mavis mcp create bash-mcp \`
     --transport streamable-http \`
-    --url http://${WSL_IP}:54321/mcp/ \`
+    --url http://127.0.0.1:54321/mcp/ \`
     --enabled true \`
-    --description "WSL bash executor \u2014 REQUIRED for any WSL command. Tools: bash_run_command, bash_check_env, bash_list_binaries, bash_which, bash_mcp_status, bash_mcp_classify, bash_mcp_audit_read, bash_mcp_session_create/run/destroy/list. DO NOT use \`wsl -d ... -- bash -c \"...\"\` from PowerShell \u2014 quoting, UTF-16, and PATH bugs. Call bash_run_command({command: \"...\"}). Safety: denylist + timeouts + output cap; pass dangerous=true to bypass soft denylist."
+    --description "WSL bash executor \u2014 REQUIRED for any WSL command. Tools (v0.11.0, 17): bash_run_command, bash_check_env, bash_list_binaries, bash_which, bash_mcp_status, bash_mcp_classify, bash_mcp_audit_read, bash_mcp_session_create/run/destroy/list, bash_mcp_session_fork, bash_mcp_env_share/list/delete, bash_mcp_session_bind_env. DO NOT use \`wsl -d ... -- bash -c \"...\"\` from PowerShell \u2014 quoting, UTF-16, and PATH bugs. Call bash_run_command({command: \"...\"}). Safety: denylist + timeouts + output cap; pass dangerous=true to bypass soft denylist. The endpoint requires a bearer token."
 MCEOF
 echo ""
 echo "(If bash-mcp is already registered, this is a no-op update.)"
 echo ""
-echo "OPTIONAL: Auto-start on Windows login (Scheduled Task)"
+echo ""
+echo "The server also requires a bearer token (v1.0). This installer writes it into"
+echo "the mcp.json entry as an Authorization header. To do it by hand:"
+echo "    token=\$(cat ~/.local/share/bash-mcp/auth_token)"
+echo ""
+echo "OPTIONAL: a dedicated Auto-start task (the SemanticMemory-WSL-Bootstrap"
+echo "  task already starts bash-mcp, so this is only for standalone installs)"
 echo "  Run as Administrator from PowerShell:"
 echo "    powershell -ExecutionPolicy Bypass -File $REPO_ROOT\\infra\\windows\\install-task.ps1"
 echo ""

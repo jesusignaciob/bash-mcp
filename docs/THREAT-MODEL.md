@@ -1,0 +1,137 @@
+# bash-mcp — threat model (STRIDE)
+
+**Scope.** The bash-mcp MCP server as deployed on a single Windows host with
+WSL2: one user, one agent client (MiniMax Code / Cursor / OpenCode), a local
+audit log, a local session store, and the Windows↔WSL loopback hop.
+
+**Version.** 1.0.0 · **Owner:** the bash-mcp maintainer.
+
+---
+
+## 1. What the system does
+
+bash-mcp exposes WSL bash to an AI agent as a set of MCP tools. The agent
+asks for a command; bash-mcp runs it as the WSL user and records what
+happened. That makes it, deliberately, a **remote-command-execution surface
+with an AI in the loop** — the highest-value target on the machine.
+
+## 2. Assets
+
+| Asset | Why it matters | Where it lives |
+|---|---|---|
+| The WSL user's shell | Arbitrary code execution as that user | `bash -lc` subprocess |
+| The bearer token | Grants access to the command surface | `~/.local/share/bash-mcp/auth_token` (0600) and the client config |
+| Session state (`cwd`, `env`) | Can carry secrets (tokens, API keys) | `~/.local/share/bash-mcp/sessions.db` (SQLite) |
+| Audit log | The only record of what was executed | `~/.local/share/bash-mcp/audit.jsonl` |
+| The Windows host filesystem | Reachable through `/mnt/c` | The WSL mount |
+| The denylist policy | The actual safety floor | `src/bash_mcp/safety.py` |
+
+## 3. Actors
+
+| Actor | Capability assumed |
+|---|---|
+| **The agent** (model + client) | Can call any exposed tool, with any argument, at any time. Its output may be steered by untrusted content it read. |
+| **The user** | Owns the machine; installs the server, the token and the client config. |
+| **Another local process** | Runs as the same WSL user (or as another Windows user). It can read anything the WSL user can read. |
+| **Something on the network** | Can reach the WSL IP **only if** the server is re-exposed (`FASTMCP_SERVER_HOST` overridden). By default it cannot reach it at all. |
+| **Untrusted content** | Web pages, files and command output the agent reads, which may contain prompt-injection payloads. |
+
+## 4. Trust boundaries
+
+```
+  ┌─ Windows host ───────────────────────────────────────────┐
+  │  agent client ──[B1: MCP over HTTP]──┐                  │
+  │  other processes ────────────────────┐│                  │
+  └─────────────────────────────────────┼┼──────────────────┘
+                                        ││
+  ┌─ WSL2 ───────────────────────────────┼┼──────────────────┐
+  │  server ──[B2: tool surface]──┐      ││                  │
+  │  denylist ──[B3: policy]──┐    │      ││                  │
+  │  state (db, audit) ──[B4]─┘    │      ││                  │
+  │  bash -lc ← the command runs as the WSL user              │
+  └────────────────────────────────────────────────────────────┘
+```
+
+- **B1 — transport.** The MCP endpoint. Protected by the bearer token and,
+  by default, by the loopback bind (127.0.0.1).
+- **B2 — tool surface.** What a tool may do. `bash_run_command` is, by
+  design, unrestricted; the guardrails live at B3.
+- **B3 — policy.** The HARD/SOFT denylist in `safety.py`. This is the
+  server-side floor and the only one that cannot be bypassed by the client.
+- **B4 — persistent state.** Who can read or alter the session store and the
+  audit log.
+
+## 5. STRIDE analysis
+
+### S — Spoofing
+
+| Threat | Mitigation | Residual risk |
+|---|---|---|
+| Another process calls the MCP endpoint pretending to be the client | The endpoint requires `Authorization: Bearer <token>`; the token is compared in constant time (`hmac.compare_digest`) | Any process running as the same WSL user can read the token file (0600) and therefore impersonate the client. Accepted: such a process can already run `bash` directly. |
+| A stale client (old session id) is mistaken for a valid one | The MCP session id is per-connection; the server rejects unknown sessions | — |
+| A user on the LAN reaches the server | The server binds `127.0.0.1` by default, so the LAN path does not exist. `FASTMCP_SERVER_HOST` can override it — that is an explicit operator decision, documented in the README | Re-exposing the port without a token in the client config would be a misconfiguration |
+
+### T — Tampering
+
+| Threat | Mitigation | Residual risk |
+|---|---|---|
+| A caller changes the command that gets executed | The denylist is applied server-side to every command; HARD patterns cannot be bypassed by the client | The agent can still run any command the denylist does not match. The denylist is a blacklist — it is a floor, not a sandbox. |
+| A caller edits the session store | The store lives in the user's data directory | Any same-user process can edit the SQLite file. Accepted (same reasoning as above) |
+| A caller edits the audit log to hide what happened | The log is append-only by convention | **No integrity protection**: no hash chain, no signature, no remote shipping. An attacker with write access can rewrite history. Mitigation today is only file permissions. Recommended next: ship the log (Loki/CloudWatch) so a copy exists outside the host. |
+| A caller tampers with the bearer token file | 0600 permissions; the token is regenerated only when absent | A same-user process can replace the token and capture the next client connection that trusts it |
+
+### R — Repudiation
+
+| Threat | Mitigation | Residual risk |
+|---|---|---|
+| "I never ran that command" | Every tool call is logged with an `audit_id`, the tool name, the outcome and (for commands) the arguments | The log is local and writable by the user → it proves *something happened*, not *who* did it. There is no remote copy and no signed record |
+
+### I — Information disclosure
+
+| Threat | Mitigation | Residual risk |
+|---|---|---|
+| Secrets leaking into the audit log | The audit trail records **env key names only, never values** | Command *arguments* are still recorded in full, so a command that embeds a secret (`curl -H "Authorization: $TOKEN"` where the token is inlined) writes it to the log. This is a known gap; the operator must not inline secrets in commands |
+| Secrets leaking back through the tool responses | Shared environments are write-only: `bash_mcp_env_share` and `bash_mcp_env_list` return key names and counts, never values | `bash_run_command` returns whatever the command printed — a command that echoes a secret returns it to the agent by design |
+| The bearer token leaking into logs or the transcript | The token is never printed by the server (it logs the *path*); the installer writes it into the client config, where headers are write-only | A client that echoes its headers would leak it; the runtime does not |
+
+### D — Denial of service
+
+| Threat | Mitigation | Residual risk |
+|---|---|---|
+| One long command freezes the server | Since 1.0 the tool bodies run in a worker thread, so the event loop stays free (measured: three 2-second commands on three sessions finish in 2.02 s instead of 6.04 s) | The MCP streamable-http transport serializes messages **within one session**: concurrent tool calls on the *same* session can queue or stall. Use separate sessions, or serialize the calls |
+| A runaway subprocess | Per-command timeout (30 s default, 10 min cap), output truncation (50 KB) | A command that ignores SIGTERM runs until the timeout kills it |
+| Too many concurrent subprocesses | The executor's semaphore (8) | — |
+| A caller floods the endpoint | The bearer token plus the loopback bind | A same-user process can still flood it |
+
+### E — Elevation of privilege
+
+| Threat | Mitigation | Residual risk |
+|---|---|---|
+| The agent runs something the user would not | HARD denylist (`rm -rf /`, `dd of=/dev/sd*`, fork bombs…) — not bypassable, even with `dangerous=true` | The denylist is finite. It cannot enumerate every harmful command; a determined agent can find a gap |
+| The client-side hook is bypassed | The hook (deny PowerShell shapes that break against WSL) is **advisory**: it lives in the client, so a modified or malicious client ignores it | **The server-side denylist is the only real floor.** The hook is a usability guard, not a security control |
+| The agent escalates from WSL to Windows | `/mnt/c` is mounted and writable by the WSL user | **Not mitigated.** bash-mcp runs as a user that can write the Windows filesystem. Treat any agent with bash-mcp access as having write access to `/mnt/c` |
+| A shared environment leaks a secret into another session | The shared env is applied only to the sessions that subscribed to it | An agent can bind any session to any shared env it can name |
+
+## 6. Trust assumptions that are not enforced by code
+
+1. The client is honest about the token (the hook is advisory).
+2. The WSL user's own processes are trusted.
+3. The audit log is a record, not an attestation.
+4. `/mnt/c` is inside the blast radius of "the agent can run bash".
+
+## 7. Recommended next steps
+
+1. **Ship the audit log off-host** (Loki / CloudWatch / syslog). That is the
+   only way to get repudiation resistance and to survive a host compromise.
+2. **Add an integrity chain to the audit log** (a rolling hash per entry) so
+   edits are detectable.
+3. **A "no /mnt/c" mode** for deployments that do not want the agent writing
+   to the Windows filesystem.
+4. **Per-tool scopes** in the token (e.g. read-only tokens that cannot call
+   `bash_run_command` at all).
+
+## 8. Change log
+
+| Date | Change |
+|---|---|
+| 2026-12-13 | First version, written for the 1.0.0 release. |

@@ -40,7 +40,9 @@ def _isolated_audit(tmp_path, monkeypatch):
 
 
 def _tool(name: str):
-    return server.mcp._tool_manager._tools[name].fn
+    from tests.tool_caller import tool_fn
+
+    return tool_fn(name)
 
 
 def _audit_entries() -> list[dict]:

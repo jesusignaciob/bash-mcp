@@ -154,9 +154,9 @@ def test_default_gzip_threshold_is_one_mib():
 def test_gzip_enabled_by_default_in_status(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     monkeypatch.setattr(audit, "_AUDIT_FILE", None)
-    from bash_mcp import server
+    from tests.tool_caller import tool_fn
 
-    out = server.mcp._tool_manager._tools["bash_mcp_status"].fn()
+    out = tool_fn("bash_mcp_status")()
     assert out["audit"]["gzip_enabled"] is True
     assert out["audit"]["gzip_threshold_bytes"] == 1024 * 1024
 
@@ -164,8 +164,8 @@ def test_gzip_enabled_by_default_in_status(monkeypatch, tmp_path):
 def test_status_reports_gzip_and_plaintext_backup_counts(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     monkeypatch.setattr(audit, "_AUDIT_FILE", None)
-    from bash_mcp import server
+    from tests.tool_caller import tool_fn
 
-    out = server.mcp._tool_manager._tools["bash_mcp_status"].fn()
+    out = tool_fn("bash_mcp_status")()
     assert "gzip_backups" in out["audit"]
     assert "plaintext_backups" in out["audit"]

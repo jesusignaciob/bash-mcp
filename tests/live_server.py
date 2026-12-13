@@ -82,6 +82,18 @@ class ProbeResult:
     detail: str = ""
 
 
+def auth_headers() -> dict[str, str]:
+    """The Authorization header the live server expects (v1.0).
+
+    The token comes from `BASH_MCP_AUTH_TOKEN` (how CI runs) or from the
+    persisted token file (how a local run works).
+    """
+    from bash_mcp import auth
+
+    token = auth.load_token()
+    return auth.authorization_header(token) if token else {}
+
+
 def port_open(host: str, port: int, timeout: float = 1.0) -> bool:
     """True when something accepts TCP connections on host:port."""
     try:
@@ -122,6 +134,7 @@ def handshake(endpoint: str, timeout: float = 5.0) -> tuple[bool, str]:
         headers={
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
+            **auth_headers(),
         },
     )
     try:

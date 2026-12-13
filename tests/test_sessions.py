@@ -423,11 +423,12 @@ def _call(name: str):
     helper digs out the underlying function so unit tests can call it
     directly with Python kwargs.
     """
-    from bash_mcp import server as _server
+    from tests.tool_caller import tool_fn
 
-    tool = _server.mcp._tool_manager._tools[name]
-    # FunctionTool exposes the underlying function via .fn
-    return tool.fn
+    # FunctionTool exposes the underlying function via .fn; since v1.0 it
+    # is a coroutine (the body runs in a worker thread), so the helper
+    # awaits it for us.
+    return tool_fn(name)
 
 
 

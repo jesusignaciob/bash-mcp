@@ -201,8 +201,8 @@ def test_ttl_evicted_session_returns_none_from_get():
 
 def test_ttl_evicted_session_returns_404_from_session_run_tool():
     """After TTL eviction, calling bash_mcp_session_run returns SESSION_NOT_FOUND."""
-    from bash_mcp import server
-    _session_run = server.mcp._tool_manager._tools["bash_mcp_session_run"].fn
+    from tests.tool_caller import tool_fn
+    _session_run = tool_fn("bash_mcp_session_run")
     _set_ttl(60)
     s = _make_old_session(60, age_s=120.0)
     sessions._evict_idle()
@@ -295,14 +295,14 @@ def test_ttl_janitor_thread_logs_warning_on_sweep_failure(capsys, monkeypatch):
 
 def test_ttl_status_reflects_idle_timeout_s():
     _set_ttl(123)
-    from bash_mcp import server
-    out = server.mcp._tool_manager._tools["bash_mcp_status"].fn()
+    from tests.tool_caller import tool_fn
+    out = tool_fn("bash_mcp_status")()
     assert out["sessions"]["idle_timeout_s"] == 123
 
 
 def test_ttl_status_janitor_enabled_field():
-    from bash_mcp import server
-    _status = server.mcp._tool_manager._tools["bash_mcp_status"].fn
+    from tests.tool_caller import tool_fn
+    _status = tool_fn("bash_mcp_status")
     _set_ttl(0)
     out = _status()
     assert out["sessions"]["janitor_enabled"] is False

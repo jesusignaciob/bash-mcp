@@ -49,3 +49,12 @@ def live_server():
         # pytrace=False: the reason IS the diagnostic; a 40-line traceback
         # repeated for every e2e test would only bury it.
         pytest.fail(result.reason, pytrace=False)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _close_tool_event_loop():
+    """Close the event loop the test tools run on (see tests/tool_caller.py)."""
+    yield
+    from tests.tool_caller import shutdown
+
+    shutdown()

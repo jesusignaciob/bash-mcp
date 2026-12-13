@@ -1,13 +1,13 @@
 ﻿---
 name: bash-mcp
-description: "WSL bash executor MCP — REQUIRED way to run WSL commands from the agent. Triggers on 'wsl', 'bash', 'shell', 'command', 'exec', 'terminal', 'ubuntu', 'linux', or any prompt that requires running shell commands inside WSL. Use bash_run_command instead of `wsl -d ... -- bash -c \"...\"` from PowerShell — the latter has quoting, UTF-16, and PATH bugs. Other tools: bash_check_env (OS/PATH info), bash_list_binaries (known tools), bash_which (resolve binary), bash_mcp_status (service health), bash_mcp_classify (denylist explainer, v0.7), bash_mcp_audit_read (read audit backups, v0.7.1), bash_mcp_session_create/run/destroy/list (stateful cwd+env sessions, v0.6). Per-project cwd allowlists via `.bash-mcp.toml` (v0.8): drop a TOML in your repo root to extend or replace the global allowlist. v0.9: sessions are persisted to disk and restored when the server restarts. v0.11: bash_mcp_session_fork branches a session, and the shared-env tools (bash_mcp_env_share/list/delete, bash_mcp_session_bind_env) let several sessions share one live set of variables."
+description: "WSL bash executor MCP — REQUIRED way to run WSL commands from the agent. Triggers on 'wsl', 'bash', 'shell', 'command', 'exec', 'terminal', 'ubuntu', 'linux', or any prompt that requires running shell commands inside WSL. Use bash_run_command instead of `wsl -d ... -- bash -c \"...\"` from PowerShell — the latter has quoting, UTF-16, and PATH bugs. Other tools: bash_check_env (OS/PATH info), bash_list_binaries (known tools), bash_which (resolve binary), bash_mcp_status (service health), bash_mcp_classify (denylist explainer, v0.7), bash_mcp_audit_read (read audit backups, v0.7.1), bash_mcp_session_create/run/destroy/list (stateful cwd+env sessions, v0.6). Per-project cwd allowlists via `.bash-mcp.toml` (v0.8): drop a TOML in your repo root to extend or replace the global allowlist. v0.9: sessions are persisted to disk and restored when the server restarts. v1.0: the endpoint needs a bearer token and listens on 127.0.0.1. v0.11: bash_mcp_session_fork branches a session, and the shared-env tools (bash_mcp_env_share/list/delete, bash_mcp_session_bind_env) let several sessions share one live set of variables."
 license: MIT
 metadata:
   version: "1.9"
   category: tools
 ---
 
-# bash-mcp — WSL Bash Executor (v0.11.0)
+# bash-mcp — WSL Bash Executor (v1.0.0)
 
 The **REQUIRED** way to run WSL bash commands from this agent. Replaces the old `wsl -d Ubuntu-22.04 -- bash -lc "..."` pattern.
 
@@ -244,12 +244,28 @@ bash_mcp_session_run({session_id, command: "pwd && echo $DEBUG"})
 bash_mcp_session_destroy({session_id})
 ```
 
+## Security (v1.0)
+
+- The endpoint **requires a bearer token**: `Authorization: Bearer <token>`. The
+  token is generated on the first start and stored 0600 in
+  `~/.local/share/bash-mcp/auth_token`. If a call comes back `401`, the client
+  config is missing the header — run `./infra/update-client.sh` from the repo
+  to resync it.
+- The server listens on **127.0.0.1** only. There is no WSL IP in the URL any
+  more, so a WSL reboot does not break the configuration.
+- The **denylist is the floor**: HARD patterns cannot be bypassed by any
+  client. The PreToolUse hook above is a usability guard, not a security
+  control.
+- Shared-environment **values are never echoed** and never audited — only key
+  names.
+- The full analysis is in `docs/THREAT-MODEL.md`.
+
 ## Operational Notes
 
 - Server runs in WSL inside a `screen` session (`screen -r bash-mcp` to attach; this instance has `systemd=false`, so `systemctl --user` does nothing). Start it with `bash ~/projects/bash-mcp/infra/launcher.sh`.
-- Listens on `http://172.20.50.88:54321/mcp/` (WSL IP changes on reboot; run `./infra/update-ip.sh` from the repo root to refresh).
+- Listens on `http://127.0.0.1:54321/mcp/` with a bearer token. If the client config drifts, run `./infra/update-client.sh` from the repo root to resync the URL and the `Authorization` header.
 - Logs: `screen -r bash-mcp` (detach with Ctrl-A d).
-- The server handles one request at a time: while it runs a tool call it does not answer other MCP requests. If you run this project's test suite *through* bash-mcp, the 24 end-to-end tests are skipped (with a visible reason). Run them from a shell outside the server: `uv run pytest tests/ -m e2e -v -rs`.
+- The server answers while a command runs (the tool bodies are offloaded to a worker thread), but the MCP transport serialises messages *within one session*: parallel tool calls on the same session queue. Use separate sessions, or serialise the calls. If you run this project's test suite *through* bash-mcp, the 24 end-to-end tests are skipped (with a visible reason). Run them from a shell outside the server: `uv run pytest tests/ -m e2e -v -rs`.
 - Audit: `tail -f ~/.local/share/bash-mcp/audit.jsonl`.
 - Deploy a fresh WSL/Windows setup: `./infra/install.sh` from the repo root.
 

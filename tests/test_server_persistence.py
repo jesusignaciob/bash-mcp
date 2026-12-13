@@ -16,7 +16,9 @@ def _status() -> dict:
     FastMCP wraps each `@mcp.tool` function in a FunctionTool; the plain
     function lives behind `.fn` (same pattern as test_sessions.py).
     """
-    return server.mcp._tool_manager._tools["bash_mcp_status"].fn()
+    from tests.tool_caller import tool_fn
+
+    return tool_fn("bash_mcp_status")()
 
 
 def test_status_reports_session_persistence():

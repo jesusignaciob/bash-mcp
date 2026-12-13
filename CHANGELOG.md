@@ -7,6 +7,75 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] — 2026-12-13
+
+The first stable release. The public API is frozen for the whole 1.x line
+(see "API stability" in the README).
+
+### Added
+
+- **Bearer-token authentication (always on).** A new module
+  `src/bash_mcp/auth.py` owns the token and an ASGI middleware that rejects
+  every request without `Authorization: Bearer <token>` (401 + a
+  `WWW-Authenticate` header). The token is generated on the first start and
+  stored 0600 in `~/.local/share/bash-mcp/auth_token`;
+  `BASH_MCP_AUTH_TOKEN` overrides it (that is how CI runs). The comparison
+  uses `hmac.compare_digest`. There is no unauthenticated mode: the endpoint
+  executes shell commands.
+- **Continuous integration.** `.github/workflows/ci.yml` runs the whole
+  suite — unit **and** end-to-end against a live server — the live smoke run
+  and the architecture-diagram freshness check, on Python 3.10 and 3.12.
+- **A threat model.** `docs/THREAT-MODEL.md`: the trust boundaries, the
+  STRIDE analysis and the residual risks that are *not* mitigated.
+- **API stability contract** documented in the README: tool names,
+  arguments, return shapes and error codes are stable for 1.x.
+
+### Changed
+
+- **The server listens on `127.0.0.1` by default** (was `0.0.0.0`). The
+  WSL IP is no longer part of the client URL, so a WSL reboot no longer
+  invalidates the configuration, and nothing on the network can reach the
+  command surface. `FASTMCP_SERVER_HOST` can still override it.
+- **The tool bodies run in a worker thread.** FastMCP 2.7 called a
+  synchronous tool function directly on the event loop, so one long command
+  froze every other request. Measured: three 2-second commands on three
+  sessions now finish in 2.02 s instead of 6.04 s, and the status tool
+  answers while a command runs. `BASH_MCP_TOOL_OFFLOAD=0` restores the old
+  behaviour.
+- **`bash_mcp_status` reports the auth posture** (`auth.required`,
+  `auth.token_path`, `auth.token_source`, `auth.bind_host`) — never the
+  token itself.
+- **`infra/install.sh`** writes the loopback URL and the `Authorization`
+  header into the client config; **`infra/update-client.sh`** (new) syncs
+  only that entry.
+
+### Removed
+
+- **`infra/update-ip.sh`** — with the loopback URL the WSL IP is no longer
+  part of the configuration. Use `infra/update-client.sh`.
+
+### Breaking changes
+
+- The endpoint requires a bearer token. Run `./infra/install.sh` (writes the
+  header) or `./infra/update-client.sh` (syncs the client config only).
+- The URL is `http://127.0.0.1:54321/mcp/`.
+- Clients must send the `Authorization` header. The MiniMax Code runtime
+  supports it through the `headers` field of the server entry.
+
+### Tests
+
+- **436 passing** (up from 338), 115 smoke cases, 26 end-to-end cases.
+- New `tests/test_auth.py` (13 cases): token generation, persistence,
+  permissions, precedence of the environment variable, and the middleware
+  (no token → 401, wrong token → 401, right token → 200, non-HTTP scopes
+  pass through).
+- New `tests/tool_caller.py`: the tools are async since v1.0, so the
+  synchronous unit tests call them through a helper that awaits the body.
+- New end-to-end case: the server answers other requests while a long tool
+  call is running.
+- The smoke script and the end-to-end suite authenticate with the token
+  (from the environment, or from the persisted file).
+
 ## [0.11.0] — 2026-11-16
 
 ### Added

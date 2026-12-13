@@ -18,34 +18,44 @@ Running WSL commands from PowerShell (`wsl -d Ubuntu-22.04 -- bash -lc "..."`) h
 
 [MIT](LICENSE)
 
-## What's new in v0.11.0
+## What's new in v1.0.0
 
-- **`bash_mcp_session_fork(session_id, name?, cwd?)`** — a session can now be
-  branched. The copy starts with the parent's `cwd` and its own `env` exactly
-  as they are at that instant, and the parent is left untouched: it is a
-  branch, not a move. A shared-env binding is inherited *by reference*, so
-  the copy keeps seeing that env live. The fork is an ordinary session, so it
-  is persisted to disk like any other (v0.9).
-- **Shared environments** — a named dict of variables that several sessions
-  can subscribe to, re-read on **every** run. Rotating a token in the shared
-  env updates every subscribed session on its next command.
-  - `bash_mcp_env_share(name, vars, unset?)` — create or update a shared env
-    (`vars` merges, `unset` removes keys).
-  - `bash_mcp_env_list()` — the shared envs and the sessions subscribed to each.
-  - `bash_mcp_env_delete(name)` — delete it and unsubscribe the sessions.
-  - `bash_mcp_session_bind_env(session_id, env_name?)` — subscribe a session;
-    omit `env_name` to unsubscribe.
-  - **Layering:** `os.environ` < shared env < the session's own env. The
-    session's own value wins when both define the same key.
-  - **One shared env per session**; binding again replaces the previous one.
-  - **The values are write-only.** They are applied to the commands but never
-    echoed back: `env_share` and `env_list` return key names and counts only,
-    and the audit log records keys, never values — same rule as the rest of
-    the audit trail.
-- **17 tools** (up from 12). `bash_mcp_status` now derives the tool list from
-  the FastMCP tool manager instead of a hand-maintained list, so a new tool
-  can never drift out of sync.
-- 422 tests passing (up from 347).
+**This release changes how you reach the server. Read the breaking changes below before upgrading.**
+
+- **The endpoint requires a bearer token.** A token is generated on the first
+  start, stored in `~/.local/share/bash-mcp/auth_token` with `0600`
+  permissions, and written into the client config as an
+  `Authorization: Bearer <token>` header. There is no "no auth" mode: the
+  endpoint executes shell commands, so it always has a token. `BASH_MCP_AUTH_TOKEN`
+  overrides the stored one (that is how CI runs).
+- **The server listens on `127.0.0.1` only.** The WSL IP is no longer part
+  of the URL, so a WSL reboot no longer invalidates the client config, and
+  nothing on the network can reach the command surface at all. Override with
+  `FASTMCP_SERVER_HOST` if you deliberately want to expose it.
+- **A long command no longer freezes the server.** The tool bodies run in a
+  worker thread, so the event loop stays free: measured, three 2-second
+  commands on three sessions finish in **2.02 s** instead of 6.04 s. Set
+  `BASH_MCP_TOOL_OFFLOAD=0` to go back to the old, fully serialised
+  behaviour.
+- **Continuous integration.** `.github/workflows/ci.yml` runs the whole
+  suite (unit **and** end-to-end against a live server), the live smoke run
+  and the architecture-diagram freshness check, on Python 3.10 and 3.12.
+- **A threat model** (`docs/THREAT-MODEL.md`) documents the trust boundaries,
+  the STRIDE analysis and the residual risks — including the ones that are
+  *not* mitigated (`/mnt/c` is writable, the audit log has no integrity
+  protection, the client-side hook is advisory).
+- **The API is frozen for the 1.x line.** Tool names, arguments, return
+  shapes and error codes are stable from now on. See **API stability**.
+- 436 tests passing (up from 338), 115 smoke cases.
+
+### Breaking changes
+
+| Change | What you have to do |
+|---|---|
+| The endpoint needs a bearer token | Run `./infra/install.sh` (it writes the header) or `./infra/update-client.sh` (it only syncs the client config) |
+| The URL is `http://127.0.0.1:54321/mcp/` | Nothing, if you run the installer; otherwise update the client entry |
+| `infra/update-ip.sh` is gone | Use `infra/update-client.sh` (the WSL IP is no longer part of the URL) |
+| The server binds loopback | Nothing — unless you had set `FASTMCP_SERVER_HOST` yourself |
 
 ## What's new in v0.11.0
 
@@ -251,6 +261,25 @@ daemon janitor thread (opt-in via `BASH_MCP_SESSION_IDLE_TIMEOUT_S`) and
 gzip-on-rotation for the audit log (on by default above 1 MiB via
 `BASH_MCP_AUDIT_GZIP_THRESHOLD_BYTES`; `0` disables it).
 
+## Security
+
+The endpoint runs shell commands as the WSL user, so it is treated as a
+command-execution surface:
+
+- **Bearer token (always on).** Generated on the first start, stored 0600 in
+  `~/.local/share/bash-mcp/auth_token`, compared in constant time. Set
+  `BASH_MCP_AUTH_TOKEN` to pin your own.
+- **Loopback only.** The server binds `127.0.0.1`; the client reaches it
+  through the WSL↔Windows loopback forwarding.
+- **The denylist is the server-side floor.** HARD patterns cannot be
+  bypassed by any client; SOFT ones need `dangerous=true`. The client-side
+  PreToolUse hook is a *usability* guard, not a security control — a modified
+  client ignores it.
+- **Secrets are not echoed.** Shared-environment values are write-only, and
+  the audit log records environment **key names**, never values.
+- **The full analysis** — trust boundaries, STRIDE, residual risks — is in
+  [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md).
+
 ## Safety
 
 Full list lives in `src/bash_mcp/safety.py`. Snapshot:
@@ -296,6 +325,9 @@ All via environment variables. Set them in the `Environment=` lines of `infra/sy
 | `BASH_MCP_MAX_CONCURRENT` | `8` | Max in-flight subprocesses |
 | `BASH_MCP_SESSION_PERSIST` | `1` | Persist sessions to disk (v0.9). `0` = off |
 | `BASH_MCP_SESSION_DB_PATH` | `$XDG_DATA_HOME/bash-mcp/sessions.db` | Session store location (v0.9) |
+| `BASH_MCP_AUTH_TOKEN` | *(generated)* | Bearer token for the HTTP endpoint. Generated on the first start and stored 0600; set it to pin your own (v1.0) |
+| `BASH_MCP_TOOL_OFFLOAD` | `1` | Run the tool bodies in a worker thread so a long command does not freeze the server. `0` = old, fully serialised behaviour (v1.0) |
+| `FASTMCP_SERVER_HOST` | `127.0.0.1` | Bind address. Keep it on loopback: the endpoint executes commands (v1.0) |
 
 Shared environments live in the same SQLite file (tables `shared_envs` and
 `session_env_bindings`). Limits: at most `MAX_ENV_VARS` (256) variables per
@@ -479,7 +511,22 @@ Max 8 concurrent subprocesses by default. Excess calls queue (don't drop). Tune 
 bash_mcp_status  # → concurrency.max_concurrent, concurrency.active
 ```
 
-If you make 20 parallel tool calls, 8 run, 12 queue. The semaphore is at the executor boundary, so `bash_run_command`, `bash_check_env`'s version probes, and any future subprocess-using tool all share the same cap.
+The semaphore is at the executor boundary, so `bash_run_command`, `bash_check_env`'s version probes, and any future subprocess-using tool all share the same cap.
+
+**What is really parallel (measured).** Since v1.0 the tool bodies run in a
+worker thread, so the server keeps answering while a command runs:
+
+| Scenario | Before (v0.10) | Now (v1.0) |
+|---|---|---|
+| Three 2-second commands, **three sessions** | 6.04 s | **2.02 s** |
+| One long command, the status tool meanwhile | the status tool waited for the command to finish | the status tool answers immediately |
+
+**The limit.** The MCP streamable-http transport serialises messages
+*within one session*: several concurrent tool calls on the **same** session
+queue (and can stall the client waiting for a response that the transport
+keeps open). If you need parallelism, use separate sessions or serialise
+the calls. Set `BASH_MCP_TOOL_OFFLOAD=0` to restore the old fully serialised
+behaviour.
 
 ### Health check (no SSH/curl needed)
 
@@ -487,22 +534,41 @@ If you make 20 parallel tool calls, 8 run, 12 queue. The semaphore is at the exe
 # Via MiniMax Code (recommended):
 bash_mcp_status
 
-# Or via shell + curl:
-curl http://localhost:54321/mcp/  # then initialize + tools/call bash_mcp_status
+# Or via shell + curl (the endpoint needs the bearer token since v1.0):
+TOKEN=$(cat ~/.local/share/bash-mcp/auth_token)
+curl -X POST http://127.0.0.1:54321/mcp/ \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"curl","version":"1"}}}'
 ```
 
-### WSL IP changed (after reboot)
+### The client config (URL + token)
+
+Since v1.0 the URL is `http://127.0.0.1:54321/mcp/` — the WSL IP is not
+part of it any more, so a WSL reboot does not invalidate the config. What can
+still drift is the **token** (if the token file is regenerated) and the
+config of a second client.
 
 ```bash
 cd /home/jbecerra/projects/bash-mcp
-./infra/update-ip.sh
+./infra/update-client.sh
 ```
 
-This rewrites only the `bash-mcp` URL in `~/.minimax/mcp/mcp.json` (and `~/.cursor/mcp.json` if present). Does not touch `semantic-memory`.
+This rewrites only the `bash-mcp` entry in `~/.minimax/mcp/mcp.json` (and
+`~/.cursor/mcp.json` if present): the URL and the `Authorization` header.
+Does not touch `semantic-memory`.
 
 ### Bootstrap on Windows login
 
-`infra/launcher.sh` ships out of the box. To run it automatically on every Windows logon, register the scheduled task (run as Administrator from PowerShell):
+`infra/launcher.sh` ships out of the box, and on this machine the
+existing **`SemanticMemory-WSL-Bootstrap`** task already calls it (that
+launcher starts semantic-memory, content-matrix *and* bash-mcp, and verifies
+the three ports before exiting). So bash-mcp comes up on Windows logon with
+no extra task.
+
+For a standalone install, register a dedicated task (run as Administrator
+from PowerShell — the Task Scheduler refuses to create it otherwise):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File C:\path\to\bash-mcp\infra\windows\install-task.ps1
@@ -607,6 +673,7 @@ bash-mcp/
 ├── uv.lock
 ├── src/bash_mcp/                    # server code
 │   ├── server.py                    # FastMCP + 17 tools
+│   ├── auth.py                      # bearer token + ASGI middleware (v1.0)
 │   ├── executor.py                  # subprocess wrapper, timeout, truncation, cwd allowlist, concurrency slot
 │   ├── safety.py                    # classify(command) + quarterly denylist reviews
 │   ├── audit.py                     # JSONL append-only logger + size-based rotation
@@ -614,7 +681,8 @@ bash-mcp/
 │   ├── concurrency.py               # BoundedSemaphore wrapper
 │   ├── sessions.py                  # stateful sessions (cwd + env across calls) + fork + shared envs + fork + shared envs
 │   └── project_allowlist.py         # per-project .bash-mcp.toml resolution
-├── tests/                           # 422 tests (24 e2e need a live server)
+├── tests/                           # 436 tests (26 e2e need a live server)
+│   ├── tool_caller.py               # calls the (async) tools from the sync tests
 │   ├── conftest.py                  # session-store isolation + the live_server gate
 │   ├── live_server.py               # live-server probe + run/skip/fail decision matrix
 │   ├── test_safety.py               # denylist cases
@@ -636,7 +704,11 @@ bash-mcp/
 │   ├── test_shared_env.py           # shared environments (v0.11)
 │   ├── test_session_tools.py        # the v0.11 tools + live layering (v0.11)
 │   ├── test_live_server_probe.py    # probe decision matrix
+│   ├── test_auth.py                 # bearer token + middleware (v1.0)
 │   └── test_e2e.py                  # live-server round-trips
+├── docs/
+│   └── THREAT-MODEL.md              # STRIDE analysis (v1.0)
+├── .github/workflows/ci.yml         # CI: suite + e2e + smoke (v1.0)
 └── infra/                           # deployment artifacts
     ├── install.sh                   # idempotent deploy (--dry-run supported)
     ├── launcher.sh                  # WSL bootstrap — starts the server in screen
@@ -724,7 +796,28 @@ cd /home/jbecerra/projects/bash-mcp
 # Then from Windows PowerShell, run the printed `mavis mcp create` command.
 ```
 
-## Out of scope (deferred to v0.9+)
+## API stability (the 1.x contract)
+
+From 1.0.0 the public surface is frozen for the whole 1.x line:
+
+- **Tool names** (the 17 above) will not be renamed or removed.
+- **Tool arguments** and their meanings will not change meaning.
+- **Return shapes** and the **error envelope** (`{error: {code, message, hint,
+  documentation, ...}}`) stay as they are. New fields may be added; existing
+  ones will not change type or meaning.
+- **Error codes** are stable: `INVALID_ARGUMENT`, `INVALID_CWD`,
+  `SESSION_NOT_FOUND`, `SHARED_ENV_NOT_FOUND`, `FORBIDDEN_COMMAND`,
+  `DANGEROUS_COMMAND_REQUIRES_OVERRIDE`, `BASH_NOT_FOUND`,
+  `BACKUP_NOT_FOUND`.
+- The **session store schema** and the **audit log format** may gain fields;
+  a reader that ignores unknown fields stays compatible.
+
+What *can* change in a minor release: new tools, new optional arguments,
+new fields in a response, new audit fields.
+
+Breaking changes need a **2.0.0**.
+
+## Out of scope (deferred to 1.1+)
 
 **Already shipped:**
 
@@ -743,4 +836,4 @@ cd /home/jbecerra/projects/bash-mcp
 - ~~**Audit log compression**~~ — **shipped in v0.7.1** via `bash_mcp_audit_read` (closes the gzip one-way archival caveat) and **completed in v0.10**, which fixed the rotation pass that destroyed the oldest backup and turned the gzip threshold on by default (1 MiB). See "What's new in v0.7.1" and "What's new in v0.10.0". Remaining: audit log shipping (Loki/CloudWatch), still deferred.
 - **Audit log shipping** — Loki push API, CloudWatch Logs, or local syslog. Optional, gated by config.
 - ~~**Per-project allowlists** (`.bash-mcp.toml` in repo root)~~ — **shipped in v0.8** via the `.bash-mcp.toml` schema. See **Configuration → `.bash-mcp.toml`** above. Supports both ``extend`` (merge with global) and ``replace`` (sandbox) modes.
-- **A formal threat-model document** — STRIDE-style analysis of the audit log, the hook, the denylist, and the session lifecycle.
+- ~~**A formal threat-model document**~~ — **shipped in v1.0** as [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md): STRIDE analysis of the transport, the tool surface, the denylist and the persistent state, with the residual risks written down.

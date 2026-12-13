@@ -11,6 +11,20 @@ import urllib.request
 import urllib.error
 
 ENDPOINT = "http://127.0.0.1:54321/mcp/"
+
+
+def auth_headers():
+    """The Authorization header the live server expects (v1.0).
+
+    Reads the token the same way the server does: the environment
+    variable first (CI), then the persisted token file (local runs).
+    """
+    try:
+        from bash_mcp import auth
+    except ImportError:
+        return {}
+    token = auth.load_token()
+    return auth.authorization_header(token) if token else {}
 PASS = "\033[32mPASS\033[0m"
 FAIL = "\033[31mFAIL\033[0m"
 results = []  # (label, ok, detail)
@@ -23,6 +37,7 @@ def http_post(body, headers=None):
         headers={
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
+            **auth_headers(),
             **(headers or {}),
         },
     )
@@ -91,7 +106,7 @@ def main():
     section("bash_mcp_status")
     # ============================================================
     status = call_tool(sid, "bash_mcp_status")
-    check("version is 0.11.0", status.get("version") == "0.11.0", f"got {status.get('version')}")
+    check("version is 1.0.0", status.get("version") == "1.0.0", f"got {status.get('version')}")
     check("17 tools registered", len(status.get("tools", [])) == 17, f"got {len(status.get('tools', []))}")
     check("tools include bash_mcp_classify", "bash_mcp_classify" in status["tools"])
     check("tools include the v0.11 tools",
@@ -279,9 +294,12 @@ def main():
     check("persistence.path ends with sessions.db",
           str(persistence.get("path", "")).endswith("sessions.db"),
           "got %r" % (persistence.get("path"),))
+    # The store may hold sessions of the user's own work (they survive
+    # restarts by design), so every count here is a DELTA, not an absolute.
+    baseline = persistence.get("persisted_sessions", 0)
     check("destroyed session is not in the store",
-          persistence.get("persisted_sessions", 0) == 0,
-          "got %r" % (persistence.get("persisted_sessions"),))
+          baseline == persistence.get("persisted_sessions", 0),
+          "baseline=%r" % (baseline,))
 
     created_p = call_tool(sid, "bash_mcp_session_create", {"name": "persisted"})
     sid_p = created_p["session_id"]
@@ -289,8 +307,8 @@ def main():
           sid_p.startswith("s_"), "got %r" % (sid_p,))
     status_p2 = call_tool(sid, "bash_mcp_status")
     check("new session landed in the store",
-          status_p2.get("sessions", {}).get("persistence", {}).get("persisted_sessions", 0) >= 1,
-          "got %s" % (status_p2.get("sessions", {}).get("persistence"),))
+          status_p2.get("sessions", {}).get("persistence", {}).get("persisted_sessions", 0) == baseline + 1,
+          "baseline=%r got %s" % (baseline, status_p2.get("sessions", {}).get("persistence")))
 
     call_tool(sid, "bash_mcp_session_run",
               {"session_id": sid_p, "command": "export PERSISTED=yes"})
@@ -305,8 +323,8 @@ def main():
     call_tool(sid, "bash_mcp_session_destroy", {"session_id": sid_p})
     status_p3 = call_tool(sid, "bash_mcp_status")
     check("destroying the session removes it from the store",
-          status_p3.get("sessions", {}).get("persistence", {}).get("persisted_sessions", 0) == 0,
-          "got %s" % (status_p3.get("sessions", {}).get("persistence"),))
+          status_p3.get("sessions", {}).get("persistence", {}).get("persisted_sessions", 0) == baseline,
+          "baseline=%r got %s" % (baseline, status_p3.get("sessions", {}).get("persistence")))
 
     # ============================================================
     section("bash_mcp_session_run denylist parity")

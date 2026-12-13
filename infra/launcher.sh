@@ -32,7 +32,7 @@ screen -wipe >/dev/null 2>&1 || true
 
 for attempt in 1 2 3; do
     echo "Starting bash-mcp in screen (attempt $attempt/3)..."
-    screen -dmS bash-mcp bash -c "cd /home/jbecerra/projects/bash-mcp && source ~/.local/bin/env && export FASTMCP_SERVER_HOST=0.0.0.0 FASTMCP_SERVER_PORT=54321 && exec uv run python -m bash_mcp.server --transport streamable-http"
+    screen -dmS bash-mcp bash -c "cd /home/jbecerra/projects/bash-mcp && source ~/.local/bin/env && export FASTMCP_SERVER_HOST=127.0.0.1 FASTMCP_SERVER_PORT=54321 && exec uv run python -m bash_mcp.server --transport streamable-http"
 
     for i in $(seq 1 45); do
         if port_up 54321; then
