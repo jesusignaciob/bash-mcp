@@ -38,7 +38,17 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           python-version: ${{ matrix.python-version }}
-          enable-cache: true
+
+      # NOTE: setup-uv's built-in cache (`enable-cache: true`) runs a
+      # `uv cache prune` in its post-job step, which fails the whole job
+      # (exit code 2) on the GitHub runner. A plain actions/cache has no
+      # prune step, so the job stays green.
+      - name: Cache the uv dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}
+          restore-keys: uv-${{ matrix.python-version }}-
 
       - name: Install dependencies
         run: uv sync --frozen --dev
