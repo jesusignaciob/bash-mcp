@@ -14,7 +14,6 @@ env:
   # The server requires a bearer token (v1.0). The e2e suite and the smoke
   # script read it from the environment, exactly like the server does.
   BASH_MCP_AUTH_TOKEN: ci-${{ github.run_id }}-${{ github.run_attempt }}
-  BASH_MCP_SESSION_DB_PATH: ${{ runner.temp }}/bash-mcp-sessions.db
   FASTMCP_SERVER_HOST: 127.0.0.1
   FASTMCP_SERVER_PORT: 54321
 
@@ -26,6 +25,11 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.10", "3.12"]
+
+    env:
+      # `runner` is only available at step level, so the session store path
+      # is set here with the `github` context instead.
+      BASH_MCP_SESSION_DB_PATH: ${{ github.workspace }}/.ci-sessions.db
 
     steps:
       - uses: actions/checkout@v4
@@ -42,19 +46,22 @@ jobs:
       - name: Start the server
         run: |
           set -euo pipefail
-          uv run python -m bash_mcp.server --transport streamable-http \
+          nohup uv run python -m bash_mcp.server --transport streamable-http \
             > /tmp/bash-mcp-server.log 2>&1 &
-          for i in $(seq 1 40); do
+          for i in $(seq 1 60); do
             if curl -s -o /dev/null -X POST http://127.0.0.1:54321/mcp/ \
                 -H "Content-Type: application/json" \
                 -H "Accept: application/json, text/event-stream" \
                 -H "Authorization: Bearer $BASH_MCP_AUTH_TOKEN" \
                 --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}'; then
               echo "server up"
-              break
+              exit 0
             fi
             sleep 1
           done
+          echo "the server did not come up in 60s" >&2
+          cat /tmp/bash-mcp-server.log >&2
+          exit 1
 
       - name: Tests (unit + end-to-end against the live server)
         run: uv run pytest tests/ -q
