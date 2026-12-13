@@ -10,6 +10,11 @@ on:
         type: choice
         options: [testpypi, pypi]
         default: testpypi
+      version:
+        description: Expected version (blank accepts whatever pyproject.toml says)
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -25,6 +30,36 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: false
+
+      # A tag that does not match the version in pyproject.toml publishes
+      # the wrong artifact: the sdist and the wheel are named after the
+      # version they were built from, so `v1.0.0` pointing at a commit
+      # that says 0.1.0 uploads bash_mcp-0.1.0 under the v1.0.0 release.
+      # The check fails the job instead.
+      - name: The version matches the release
+        if: github.event_name == 'release'
+        run: |
+          set -euo pipefail
+          expected="${GITHUB_REF_NAME#v}"
+          actual="$(uv version --short)"
+          if [ "$expected" != "$actual" ]; then
+            echo "::error::the tag says $expected but pyproject.toml says $actual"
+            exit 1
+          fi
+          echo "version $actual matches the tag"
+
+      - name: The version matches the request
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          REQUESTED: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          actual="$(uv version --short)"
+          if [ -n "$REQUESTED" ] && [ "$REQUESTED" != "$actual" ]; then
+            echo "::error::$REQUESTED was requested but pyproject.toml says $actual"
+            exit 1
+          fi
+          echo "publishing version $actual"
 
       - name: Build the distributions
         run: uv build
@@ -52,6 +87,7 @@ jobs:
       # Mandatory for trusted publishing: this is what lets the job
       # prove its identity to PyPI without a stored token.
       id-token: write
+      contents: read
     steps:
       - name: Download the distributions
         uses: actions/download-artifact@v4
@@ -78,6 +114,7 @@ jobs:
     environment: pypi
     permissions:
       id-token: write
+      contents: read
     steps:
       - name: Download the distributions
         uses: actions/download-artifact@v4
