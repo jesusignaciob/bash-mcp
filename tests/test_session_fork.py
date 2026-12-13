@@ -14,6 +14,9 @@ import pytest
 from bash_mcp import session_store, sessions
 from bash_mcp.executor import InvalidCwdError
 
+# The home directory of whoever runs the suite (see test_sessions.py).
+HOME = os.path.expanduser("~")
+
 
 def _reset_sessions() -> None:
     with sessions._LOCK:
@@ -64,9 +67,9 @@ def test_fork_is_independent_from_the_parent():
 def test_fork_accepts_a_cwd_override():
     parent = sessions.create(name="parent", cwd="/tmp")
 
-    child = sessions.fork(parent.session_id, cwd="/home/jbecerra")
+    child = sessions.fork(parent.session_id, cwd=HOME)
 
-    assert child.cwd == "/home/jbecerra"
+    assert child.cwd == HOME
 
 
 def test_fork_rejects_an_invalid_cwd_override():

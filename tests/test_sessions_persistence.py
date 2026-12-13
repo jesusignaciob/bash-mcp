@@ -16,6 +16,9 @@ import pytest
 
 from bash_mcp import session_store, sessions
 
+# The home directory of whoever runs the suite (see test_sessions.py).
+HOME = os.path.expanduser("~")
+
 
 # --- helpers -------------------------------------------------------------
 
@@ -59,11 +62,11 @@ def test_destroy_removes_the_persisted_row():
 def test_apply_state_update_persists_cwd_and_env():
     state = sessions.create(name="moves", cwd="/tmp")
     sessions.apply_state_update(
-        state.session_id, "cd /home/jbecerra && export FOO=bar", exit_code=0
+        state.session_id, f"cd {HOME} && export FOO=bar", exit_code=0
     )
     rows = session_store.load_all()
     assert len(rows) == 1
-    assert rows[0]["cwd"] == "/home/jbecerra"
+    assert rows[0]["cwd"] == HOME
     assert rows[0]["env"] == {"FOO": "bar"}
 
 

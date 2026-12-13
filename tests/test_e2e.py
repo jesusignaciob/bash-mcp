@@ -21,6 +21,7 @@ quietly dropping these tests.
 from __future__ import annotations
 
 import json
+import os
 import re
 import uuid
 
@@ -192,16 +193,17 @@ def test_list_binaries(sid: str) -> None:
     out = _call_tool(sid, "bash_list_binaries")
     assert isinstance(out, list)
     assert len(out) >= 10
-    rg = next((b for b in out if b["name"] == "rg"), None)
-    assert rg is not None
-    assert rg["exists"] is True
+    # python3 is guaranteed (the CI matrix installs it); ripgrep is not.
+    py = next((b for b in out if b["name"] == "python3"), None)
+    assert py is not None
+    assert py["exists"] is True
 
 
 def test_which(sid: str) -> None:
     """which resolves rg, reports missing for nonsense."""
-    rg = _call_tool(sid, "bash_which", {"name": "rg"})
-    assert rg["exists"] is True
-    assert rg["path"]
+    py = _call_tool(sid, "bash_which", {"name": "python3"})
+    assert py["exists"] is True
+    assert py["path"]
 
     missing = _call_tool(sid, "bash_which", {"name": f"definitely-not-real-{uuid.uuid4().hex[:6]}"})
     assert missing["exists"] is False
@@ -303,7 +305,7 @@ def test_session_create_run_destroy_e2e(sid: str) -> None:
 def test_session_run_persists_cwd_e2e(sid: str) -> None:
     """`cd /tmp` then `pwd` returns /tmp in two consecutive calls."""
     created = _call_tool(sid, "bash_mcp_session_create", {
-        "name": "e2e-cwd", "cwd": "/home/jbecerra",
+        "name": "e2e-cwd", "cwd": os.path.expanduser("~"),
     })
     session_id = created["session_id"]
 

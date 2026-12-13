@@ -118,12 +118,12 @@ def test_v04_find_delete(cmd: str, expect_reject: bool) -> None:
 # --- A.2: find ... -exec rm ---
 
 @pytest.mark.parametrize("cmd,expect_reject", [
-    ("find / -exec rm {} \;", True),
+    (r"find / -exec rm {} \;", True),
     ("find /var -exec rm {} +", True),
-    ("find /tmp -type f -exec rm -f {} \;", True),
+    (r"find /tmp -type f -exec rm -f {} \;", True),
     # Negative — exec of other commands is fine
-    ("find /tmp -exec ls {} \;", False),
-    ("find /tmp -exec grep foo {} \;", False),
+    (r"find /tmp -exec ls {} \;", False),
+    (r"find /tmp -exec grep foo {} \;", False),
 ])
 def test_v04_find_exec_rm(cmd: str, expect_reject: bool) -> None:
     cls = classify(cmd)

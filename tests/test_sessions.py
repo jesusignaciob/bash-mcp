@@ -19,6 +19,11 @@ import pytest
 from bash_mcp import concurrency, sessions
 from bash_mcp.executor import InvalidCwdError
 
+# The home directory of whoever runs the suite: always an allowed root and
+# always present. Hard-coding one author's home made the suite fail
+# everywhere else.
+HOME = os.path.expanduser("~")
+
 
 # --- helpers ---
 
@@ -80,6 +85,10 @@ def test_create_custom_name():
     assert s.name == "my-build"
 
 
+@pytest.mark.skipif(
+    not os.path.isdir("/mnt/c/Users/jesus"),
+    reason="the Windows mount /mnt/c/Users/jesus does not exist here",
+)
 def test_create_custom_cwd_windows_path_converted():
     """Windows-style path is auto-converted to /mnt/c/... ."""
     _reset_sessions()
@@ -203,9 +212,9 @@ def test_run_cd_to_disallowed_root_does_not_persist():
 def test_run_cd_chain_last_wins():
     _reset_sessions()
     s = sessions.create(name="x", cwd="/home")
-    sessions.apply_state_update(s.session_id, "cd /tmp && cd /home/jbecerra", 0)
+    sessions.apply_state_update(s.session_id, f"cd /tmp && cd {HOME}", 0)
     state = sessions.get(s.session_id)
-    assert state.cwd == "/home/jbecerra"
+    assert state.cwd == HOME
 
 
 def test_run_cd_quoted():
@@ -220,7 +229,7 @@ def test_run_cd_failed_command_does_not_persist():
     """If exit_code != 0, nothing changes (even valid cd)."""
     _reset_sessions()
     s = sessions.create(name="x", cwd="/tmp")
-    sessions.apply_state_update(s.session_id, "false && cd /home/jbecerra", 1)
+    sessions.apply_state_update(s.session_id, f"false && cd {HOME}", 1)
     state = sessions.get(s.session_id)
     assert state.cwd == "/tmp"
     # But last_used_at IS updated even on failure (so list_active stays useful).
@@ -296,8 +305,8 @@ def test_session_cwd_does_not_leak_between_sessions():
     _reset_sessions()
     a = sessions.create(name="a", cwd="/tmp")
     b = sessions.create(name="b", cwd="/tmp")
-    sessions.apply_state_update(a.session_id, "cd /home/jbecerra", 0)
-    assert sessions.get(a.session_id).cwd == "/home/jbecerra"
+    sessions.apply_state_update(a.session_id, f"cd {HOME}", 0)
+    assert sessions.get(a.session_id).cwd == HOME
     assert sessions.get(b.session_id).cwd == "/tmp"
 
 
@@ -497,7 +506,7 @@ def test_session_run_tool_persists_cwd():
     """End-to-end: cd /tmp; pwd reflects /tmp; next pwd still /tmp."""
     _create = _call("bash_mcp_session_create")
     _run = _call("bash_mcp_session_run")
-    created = _create(name="cwdtest", cwd="/home/jbecerra")
+    created = _create(name="cwdtest", cwd=HOME)
     sid = created["session_id"]
     r1 = _run(sid, "cd /tmp && pwd")
     assert r1["exit_code"] == 0
