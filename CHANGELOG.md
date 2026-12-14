@@ -7,6 +7,76 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] — 2026-12-13
+
+A security release. The 1.0.0 release shipped a **denylist that was not a
+floor**: several destructive commands that the documentation promised to
+reject could be executed by changing one character. Those claims were
+wrong. This release fixes the code and corrects the documentation.
+
+### Security
+
+- **The hard denylist is now analysed at the argument level.** The rules
+  matched the raw command string, so `rm -rf /` was refused while
+  `rm -fr /`, `rm -Rf /`, `rm -r -f /` and `rm --recursive --force /`
+  were not. The command line is now tokenised the way a shell would and
+  the rules apply to the argument vectors, so the order and the spelling
+  of a flag no longer matter.
+- **A target that expands at run time is refused.** `rm -rf $ROOT` could
+  not be checked, so it is rejected instead of allowed.
+- **`sudo` moved from the soft denylist to the hard floor.** It was an
+  opt-in (`dangerous=true`), so `sudo apt install` ran as root and its
+  maintainer scripts executed entirely outside the denylist.
+- **Shell payloads and pipes into an interpreter are refused.**
+  `bash -c '…'`, `eval '…'`, `curl … | sh` and `curl … | /bin/bash`
+  executed code the rules could not see.
+- **The `mkfs` family is complete.** `mkfs -t ext4 /dev/sda`,
+  `mke2fs /dev/sda` and `mkswap /dev/sdb` were not covered.
+- **`find` and `xargs` are covered.** `find / -execdir rm {} ;` and
+  `find / | xargs rm -rf` are now refused.
+- **The cwd allowlist can no longer be escaped.** `/home/<user>/../..`
+  and a symlink pointing outside the allowed roots passed the check; the
+  cwd and the roots are now canonicalised before the comparison.
+- **The timeout kills the whole process group.** A backgrounded
+  grandchild used to keep running after the tool had already answered.
+- **The output budget is real.** The output is read incrementally and only
+  a bounded amount is kept in memory; before, the whole output was
+  buffered before being truncated.
+- **The truncation dumps are private.** They were `0644` in a `0755`
+  directory under `/tmp` and were never cleaned up. They are now `0600`
+  in a `0700` directory, capped per file and subject to a quota.
+- **The data directory and its files are private.** The data directory
+  is `0700`; `audit.jsonl`, `sessions.db` and the token file are `0600`.
+  The token file is written atomically, so it is never briefly
+  world-readable.
+- **Failed calls are audited.** A rejected call (an invalid cwd, for
+  example) returned an `audit_id` that did not exist in the log.
+
+### Changed
+
+- **`sudo` is now rejected outright**, and `dangerous=true` no longer
+  allows it. Run the privileged command outside bash-mcp if you need it.
+- **Deleting the user's own home directory is refused.** `rm -rf ~` and
+  `rm -rf $HOME` are rejected; deleting something *inside* the home
+  directory is still allowed.
+- **A project `.bash-mcp.toml` with an invalid `mode` now locks the
+  project out** instead of silently widening it to the global roots.
+- `BASH_MCP_MAX_CONCURRENT=0` no longer deadlocks every tool.
+
+### Documentation
+
+- The threat model, the README and the PyPI description no longer claim
+  that the denylist cannot be bypassed. They now say what it is — a
+  guard against destructive commands — and add a section listing what it
+  does **not** stop: a script written to disk and run later, an inline
+  payload of a non-shell interpreter, a compiled binary, the user's own
+  privileges, and `/mnt/c`.
+
+### Known limits
+
+The denylist is not a sandbox. See §8 of the threat model.
+
+
 ## [1.0.0] — 2026-12-13
 
 The first stable release. The public API is frozen for the whole 1.x line

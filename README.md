@@ -18,6 +18,32 @@ Running WSL commands from PowerShell (`wsl -d Ubuntu-22.04 -- bash -lc "..."`) h
 
 [MIT](LICENSE)
 
+## What's new in v1.0.1
+
+A **security release**. The 1.0.0 denylist matched the raw command
+string, so a handful of destructive commands could be executed by changing
+one character (`rm -fr /` where `rm -rf /` was refused). The rules are now
+matched at the argument level, and the documentation no longer claims a
+guarantee the code did not deliver.
+
+- The hard denylist is analysed per argument: flag order, long flags,
+  quoting and `..` in the path no longer get around it.
+- `sudo` is now rejected instead of being an opt-in — it was the way out
+  of every other rule.
+- A shell payload (`bash -c '…'`, `eval '…'`) or a pipe into an
+  interpreter (`curl … | sh`) is refused.
+- `mkfs -t ext4`, `mke2fs`, `mkswap`, `find -execdir rm` and
+  `find | xargs rm` are covered.
+- The cwd allowlist can no longer be escaped with `..` or a symlink.
+- The timeout kills the whole process group, the output budget is real,
+  and the truncation dumps are `0600` in a `0700` directory with a quota.
+- The data directory is `0700`; the token, the audit log and the session
+  store are `0600`. The token file is written atomically.
+- Failed calls are audited: the `audit_id` you get back now exists.
+
+**The denylist is a guard, not a sandbox.** See *What the denylist does
+not stop* below.
+
 ## What's new in v1.0.0
 
 **This release changes how you reach the server. Read the breaking changes below before upgrading.**
@@ -159,7 +185,7 @@ All changes are non-breaking. v0.7.0 callers see zero behavior change.
 
 ## What's new in v0.7.0
 
-- **`bash_mcp_classify(command)` denylist explainer** — read-only tool that returns `{class, matched_pattern, pattern_index, hint_with_dangerous_false, hint_with_dangerous_true, would_execute, would_execute_with_dangerous_true, audit_id}`. Use BEFORE `bash_run_command` if you're unsure whether a command will be rejected. Saves a round-trip and gives the exact regex that would fire.
+- **`bash_mcp_classify(command)` denylist explainer** — read-only tool that returns `{class, matched_pattern, pattern_index, hint_with_dangerous_false, hint_with_dangerous_true, would_execute, would_execute_with_dangerous_true, audit_id}`. Use BEFORE `bash_run_command` if you're unsure whether a command will be rejected. Saves a round-trip and gives the exact rule that would fire.
 - **Session auto-TTL (opt-in)** — set `BASH_MCP_SESSION_IDLE_TIMEOUT_S` to enable. A daemon janitor evicts sessions whose `last_used_at` is older than the timeout. Each eviction is audited as `tool="bash_mcp_session_destroy" reason="idle_ttl_expired"`. Default 0 = disabled (preserves v0.6 contract).
 - **Audit log gzip-on-rotation (opt-in)** — set `BASH_MCP_AUDIT_GZIP_THRESHOLD_BYTES` to enable. After rotation, any backup larger than the threshold is gzipped to `.jsonl.N.gz` (one-way; use `zcat` to inspect). Default 0 = disabled (preserves v0.3 plaintext-only behavior). _(Since v0.10 the default is 1 MiB and the pass no longer destroys the oldest backup — see "What's new in v0.10.0".)_
 - **`bash_mcp_status` extended** with `audit.{gzip_threshold_bytes, gzip_enabled}` and `sessions.{idle_timeout_s, janitor_enabled}`.
@@ -227,8 +253,7 @@ bash_mcp_run_command({command: "ls -lah /tmp"})
 // Run with custom cwd and timeout
 bash_mcp_run_command({command: "pytest -xvs", cwd: "/home/jbecerra/projects/myapp", timeout_ms: 120000})
 
-// Bypass the SOFT denylist
-bash_mcp_run_command({command: "sudo systemctl restart nginx", dangerous: true})
+// Bypass the SOFT denylist (the HARD one has no bypass)
 bash_mcp_run_command({command: "pip uninstall requests", dangerous: true})
 
 // Verify service health (audit + concurrency state)
@@ -271,10 +296,12 @@ command-execution surface:
   `BASH_MCP_AUTH_TOKEN` to pin your own.
 - **Loopback only.** The server binds `127.0.0.1`; the client reaches it
   through the WSL↔Windows loopback forwarding.
-- **The denylist is the server-side floor.** HARD patterns cannot be
-  bypassed by any client; SOFT ones need `dangerous=true`. The client-side
-  PreToolUse hook is a *usability* guard, not a security control — a modified
-  client ignores it.
+- **The denylist is the server-side floor.** It is analysed at the argument
+  level, so `rm -fr /` is refused exactly like `rm -rf /`, and `dangerous=true`
+  can never turn a rejection into an execution. SOFT rules need
+  `dangerous=true`. It is a **guard, not a sandbox** — see *What the denylist
+  does not stop* below. The client-side PreToolUse hook is a *usability*
+  guard, not a security control: a modified client ignores it.
 - **Secrets are not echoed.** Shared-environment values are write-only, and
   the audit log records environment **key names**, never values.
 - **The full analysis** — trust boundaries, STRIDE, residual risks — is in
@@ -284,20 +311,20 @@ command-execution surface:
 
 Full list lives in `src/bash_mcp/safety.py`. Snapshot:
 
-**HARD denylist** (always rejected, cannot be bypassed):
+**HARD denylist** (always rejected; `dangerous=true` cannot turn a rejection into an execution):
 
 | Category | Patterns |
 |---|---|
-| Block-device destruction | `rm -rf /` (except `/tmp`, `/home`, `/Users`); `dd of=/dev/{sd,hd,nvme,vd}*`; `> /dev/{sd,hd,nvme,vd}*`; `tee /dev/{sd,hd,nvme,vd}*`; `cat\|cp\|mv → /dev/sdX`; `mkfs /dev/*` |
-| Process / system | fork bombs (`:(){ :\|:& };:` + 3 variants); `find ... -delete`; `find ... -exec rm`; `chmod -R NNN /` |
-| Unrecoverable delete | `shred /etc /var /usr /boot /bin /sbin/*` |
-| Supply chain | `curl ... \| bash`; `wget ... \| bash`; `sudo rm` |
+| Block-device destruction | `dd of=/dev/{sd,hd,nvme,vd}*`; `> /dev/{sd,hd,nvme,vd}*`; `tee /dev/{sd,hd,nvme,vd}*`; `cat\|cp\|mv → /dev/sdX`; `mkfs*`/`mke2fs`/`mkswap` on `/dev/*` |
+| Process / system | fork bombs (`:(){ :\|:& };:` + 3 variants); `find ... -delete`; `find ... -exec rm`; `find ... -execdir rm`; `... \| xargs rm`; `chmod -R NNN /` |
+| Unrecoverable delete | `rm -rf` on `/` (except `/tmp`, `/home`, `/Users`), on the user's home, or on any target that expands at run time; `shred /etc /var /usr /boot /bin /sbin/*` |
+| Supply chain / indirection | `curl ... \| bash` (or any pipe into an interpreter); `bash -c '...'`; `eval '...'`; `sudo` (any form) |
 
 **SOFT denylist** (requires `dangerous=true`):
 
 | Category | Patterns |
 |---|---|
-| Privilege / process | `sudo`; `kill -9`; `kill -SIGKILL`; `systemctl stop\|disable\|mask` |
+| Privilege / process | `kill -9`; `kill -SIGKILL`; `systemctl stop\|disable\|mask` |
 | System changes | `git push --force` / `-f`; `chown -R`; `chmod NNN /`; `> /etc/` |
 | Package removal (v0.4) | `apt remove\|purge\|autoremove`; `pip uninstall`; `npm uninstall\|rm\|remove -g\|--global` |
 | Package install | `pip install`; `npm install -g`; `apt(-get) install` |
@@ -308,6 +335,22 @@ Every error response includes `hint` (actionable next step) and `documentation` 
 `cwd` is allowlist-validated: must resolve under `$HOME`, `/tmp`, `/home`, `/mnt/c/Users/jesus`, or `/var/tmp`. Windows-style paths (`C:\foo`) are auto-converted to `/mnt/c/foo`.
 
 Denylist is reviewed quarterly. Last review: **v0.4 (2026-09-12)** — see `safety.py` for full history.
+
+### What the denylist does not stop
+
+It is a **guard, not a sandbox**. It refuses the destructive operations it
+knows about, in the server, matched at the argument level. It does not
+contain a determined agent:
+
+- A script written to disk and then run (`printf '…' > /tmp/x.sh && bash /tmp/x.sh`).
+- An inline payload of a non-shell interpreter (`python3 -c '…'`, `perl -e '…'`).
+- A compiled binary, or anything the agent builds.
+- The user's own privileges — the server runs as the WSL user.
+- `/mnt/c`, which the WSL user can write.
+
+The bearer token and the loopback bind are what bound the damage: whoever
+reaches the endpoint can run commands as that user, and the denylist is
+the second line, not the first.
 
 ## Configuration
 
