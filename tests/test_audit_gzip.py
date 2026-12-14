@@ -230,3 +230,17 @@ def test_gzip_status_gzip_enabled_field(monkeypatch):
     monkeypatch.setattr(audit, "GZIP_THRESHOLD_BYTES", 1024)
     out = _status()
     assert out["audit"]["gzip_enabled"] is True
+
+
+# --- file permissions (hardening) ---
+
+
+def test_gzipped_backup_is_owner_only(temp_audit_dir, monkeypatch):
+    """The gzip archive holds the same content: it must not be world-readable."""
+    monkeypatch.setattr(audit, "GZIP_THRESHOLD_BYTES", 1)
+    _write_big_entry(temp_audit_dir, n=500)
+
+    gz_files = sorted(temp_audit_dir.parent.glob("*.jsonl.*.gz"))
+    assert gz_files, "expected at least one gzipped backup"
+    for gz in gz_files:
+        assert gz.stat().st_mode & 0o777 == 0o600, f"{gz.name} is world-readable"

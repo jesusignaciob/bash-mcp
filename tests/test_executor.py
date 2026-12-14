@@ -217,3 +217,110 @@ def test_project_allowlist_not_found_falls_back_to_global(tmp_path: Path) -> Non
     r = run("echo fallback-ok", cwd=str(deep))
     assert r.exit_code == 0
     assert "fallback-ok" in r.stdout
+
+
+# =====================================================================
+# v1.0.1 — executor hardening (security fix)
+# =====================================================================
+
+import subprocess
+import time
+
+
+# --- D.1: the cwd allowlist must not be escaped with `..` or a symlink ---
+
+def test_cwd_with_dotdot_is_rejected() -> None:
+    """`/home/<user>/../..` normalises to `/`, which is outside every root."""
+    home = os.path.expanduser("~")
+    with pytest.raises(InvalidCwdError) as ei:
+        run("pwd", cwd=f"{home}/../..")
+    assert "not under an allowed root" in str(ei.value)
+
+
+def test_cwd_symlink_out_of_the_allowlist_is_rejected(tmp_path: Path) -> None:
+    """A symlink under /tmp pointing at /etc must not get us into /etc."""
+    link = tmp_path / "escape-link"
+    link.symlink_to("/etc")
+    with pytest.raises(InvalidCwdError) as ei:
+        run("pwd", cwd=str(link))
+    assert "not under an allowed root" in str(ei.value)
+
+
+def test_cwd_still_works_for_a_normal_path() -> None:
+    """The canonicalisation must not break the normal case."""
+    r = run("pwd", cwd="/tmp")
+    assert r.exit_code == 0
+    assert r.stdout.strip() == os.path.realpath("/tmp")
+
+
+# --- D.2: the timeout must kill the whole process group ---
+
+def test_timeout_kills_the_whole_process_group() -> None:
+    """A backgrounded child must not survive the timeout.
+
+    `subprocess.run(timeout=...)` kills only the direct child, so the
+    grandchild kept running after the tool had already answered.
+    """
+    # A unique duration, so the assertion only sees the processes THIS run
+    # created and not leftovers from an earlier run.
+    marker = f"987.{os.getpid() % 100000:05d}"
+    # The background job is the grandchild: it is a child of the bash that
+    # gets killed, so it survives unless the whole process group is killed.
+    r = run(f"sleep {marker} & sleep {marker}", cwd="/tmp", timeout_ms=1000)
+    assert r.timed_out is True
+    time.sleep(0.5)
+    alive = subprocess.run(
+        ["pgrep", "-af", f"sleep {marker}"], capture_output=True, text=True
+    ).stdout
+    assert f"sleep {marker}" not in alive, (
+        f"the child survived the timeout: {alive!r}"
+    )
+
+
+# --- D.3: the truncation dump must not be world-readable ---
+
+def test_truncation_dump_is_private(tmp_path: Path, monkeypatch) -> None:
+    """The full output is dumped to disk; only its owner may read it."""
+    dumps = tmp_path / "dumps"
+    monkeypatch.setenv("BASH_MCP_TRUNCATION_DIR", str(dumps))
+    r = run("head -c 200000 /dev/zero | tr '\\0' 'a'", cwd="/tmp")
+    assert r.truncated is True
+    assert r.truncated_full_path, "the dump path must be reported"
+    dump = Path(r.truncated_full_path)
+    assert dump.exists()
+    assert dump.stat().st_mode & 0o077 == 0, "the dump file must not be group/world readable"
+    assert dumps.stat().st_mode & 0o077 == 0, "the dump directory must not be group/world accessible"
+
+
+def test_truncation_dump_is_capped(tmp_path: Path, monkeypatch) -> None:
+    """The dump is bounded too: it must not be an unbounded copy of stdout."""
+    dumps = tmp_path / "dumps"
+    monkeypatch.setenv("BASH_MCP_TRUNCATION_DIR", str(dumps))
+    r = run("head -c 5000000 /dev/zero | tr '\\0' 'a'", cwd="/tmp")
+    assert r.truncated is True
+    dump = Path(r.truncated_full_path)
+    assert dump.stat().st_size <= 1_000_000, "the dump must be capped"
+
+
+def test_truncation_directory_has_a_quota(tmp_path: Path, monkeypatch) -> None:
+    """Old dumps are purged so the directory cannot grow without bound."""
+    dumps = tmp_path / "dumps"
+    monkeypatch.setenv("BASH_MCP_TRUNCATION_DIR", str(dumps))
+    dumps.mkdir(parents=True, exist_ok=True)
+    # 40 files of 1 MiB each = 40 MiB, over the 16 MiB quota.
+    for index in range(40):
+        stale = dumps / f"stale-{index:03d}.out"
+        stale.write_bytes(b"x" * (1024 * 1024))
+        os.utime(stale, (0, 0))  # make them look old
+    r = run("head -c 200000 /dev/zero | tr '\\0' 'a'", cwd="/tmp")
+    assert r.truncated is True
+    total = sum(p.stat().st_size for p in dumps.iterdir())
+    assert total <= 20 * 1024 * 1024, f"the dump directory grew to {total} bytes"
+
+
+def test_the_returned_output_is_still_capped(tmp_path: Path, monkeypatch) -> None:
+    """The contract with the caller does not change: 50 KB in the response."""
+    monkeypatch.setenv("BASH_MCP_TRUNCATION_DIR", str(tmp_path / "dumps"))
+    r = run("head -c 200000 /dev/zero | tr '\\0' 'a'", cwd="/tmp")
+    assert r.truncated is True
+    assert len(r.stdout.encode()) <= 50_000 + 200

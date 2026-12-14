@@ -162,12 +162,25 @@ def test_run_command_rejects_hard(sid: str) -> None:
 
 
 def test_run_command_dangerous_requires_override(sid: str) -> None:
-    """sudo without dangerous=true must be DENIED with override hint."""
-    out = _call_tool(sid, "bash_run_command", {"command": "sudo whoami"})
+    """A soft-denylist command without dangerous=true must be DENIED."""
+    out = _call_tool(sid, "bash_run_command", {"command": "kill -9 1234"})
     assert "error" in out
     err = out["error"]
     assert err["code"] == "DANGEROUS_COMMAND_REQUIRES_OVERRIDE"
     assert "dangerous=true" in err["hint"]
+
+
+def test_run_command_sudo_is_rejected(sid: str) -> None:
+    """`sudo` is on the hard floor: it is refused, override or not."""
+    out = _call_tool(sid, "bash_run_command", {"command": "sudo whoami"})
+    assert "error" in out
+    err = out["error"]
+    assert err["code"] == "FORBIDDEN_COMMAND"
+    # The hard floor cannot be lifted with dangerous=true either.
+    out2 = _call_tool(sid, "bash_run_command",
+                      {"command": "sudo whoami", "dangerous": True})
+    assert "error" in out2
+    assert out2["error"]["code"] == "FORBIDDEN_COMMAND"
 
 
 def test_run_command_timeout(sid: str) -> None:
@@ -450,7 +463,7 @@ def test_classify_e2e_safe_command(sid: str) -> None:
 def test_classify_e2e_dangerous_command(sid: str) -> None:
     """bash_mcp_classify on a dangerous command returns class='dangerous'
     with would_execute_with_dangerous_true=True."""
-    out = _call_tool(sid, "bash_mcp_classify", {"command": "sudo apt update"})
+    out = _call_tool(sid, "bash_mcp_classify", {"command": "kill -9 1234"})
     assert out["class"] == "dangerous"
     assert out["would_execute"] is False
     assert out["would_execute_with_dangerous_true"] is True

@@ -2,6 +2,17 @@
 
 Stateless. Each call spawns a fresh `bash -lc <command>` and waits up to
 `timeout_ms` for completion. Stdout and stderr are captured and truncated.
+
+Three things this module is careful about (v1.0.1):
+
+* **The cwd is canonicalised.** The allowlist compares resolved paths, so
+  neither `..` nor a symlink can be used to step out of an allowed root.
+* **The output budget is real.** The output is read incrementally and only
+  a bounded amount is kept in memory; the rest is drained so the child
+  never blocks on a full pipe.
+* **The timeout kills the process group.** `subprocess.run(timeout=...)`
+  kills only the direct child, so a backgrounded grandchild used to keep
+  running after the tool had already answered.
 """
 
 from __future__ import annotations
@@ -9,7 +20,9 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import signal
 import subprocess
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -22,6 +35,17 @@ from bash_mcp import project_allowlist
 DEFAULT_TIMEOUT_MS = 30_000
 MAX_TIMEOUT_MS = 600_000            # 10 min hard cap
 MAX_OUTPUT_BYTES = 50_000           # truncate stdout/stderr beyond this
+
+# How much of the output is kept in memory. The dump on disk holds at most
+# this much too, so a command that prints a gigabyte cannot exhaust the
+# server's memory nor fill the disk.
+MAX_DUMP_BYTES = 1_000_000
+
+# Total size allowed in the dump directory. Older dumps are purged first.
+MAX_DUMP_TOTAL_BYTES = 16 * 1024 * 1024
+
+# Where the dumps go. Overridable so it can live on a private volume.
+TRUNCATION_DIR_ENV = "BASH_MCP_TRUNCATION_DIR"
 TRUNCATION_DIR = Path("/tmp/bash-mcp")
 
 
@@ -94,11 +118,21 @@ def _convert_windows_path(cwd: str) -> str:
     return f"/mnt/{drive}/{rest}"
 
 
+def _canonical(path: str) -> str:
+    """The fully resolved path: `..` collapsed and symlinks followed."""
+    return os.path.realpath(os.path.expanduser(str(path)))
+
+
 def _is_under_allowed_root(
     cwd: str,
     effective_roots: tuple[str, ...] | None = None,
 ) -> bool:
     """Check whether ``cwd`` is under one of the allowed roots.
+
+    Both sides are canonicalised first. Without that, `/home/<user>/../..`
+    compared as a plain string prefix looks like it is under the home
+    directory while it actually is `/`, and a symlink under an allowed
+    root can point anywhere.
 
     Args:
         cwd: The absolute cwd to check.
@@ -110,25 +144,184 @@ def _is_under_allowed_root(
             ``None`` means "fall back to the global allowlist" (the
             pre-v0.8 behavior).
     """
-    s = str(cwd)
     roots = effective_roots if effective_roots is not None else ALLOWED_CWD_ROOTS
+    target = _canonical(cwd)
     for root in roots:
-        if s == root or s.startswith(root + "/"):
+        resolved = _canonical(root)
+        if target == resolved or target.startswith(resolved + "/"):
             return True
     return False
 
 
-def _truncate(s: str, label: str, audit_id: str) -> tuple[str, bool, str | None]:
-    """Truncate `s` to MAX_OUTPUT_BYTES. On truncation, save the full copy to disk."""
-    if len(s.encode("utf-8")) <= MAX_OUTPUT_BYTES:
-        return s, False, None
+# --- the output budget ------------------------------------------------
 
-    TRUNCATION_DIR.mkdir(parents=True, exist_ok=True)
-    full_path = TRUNCATION_DIR / f"{audit_id}-{label}.out"
-    full_path.write_text(s, encoding="utf-8")
-    truncated = s.encode("utf-8")[:MAX_OUTPUT_BYTES].decode("utf-8", errors="replace")
-    suffix = f"\n[truncated at {MAX_OUTPUT_BYTES} bytes; full output at {full_path}]"
-    return truncated + suffix, True, str(full_path)
+def _truncation_dir() -> Path:
+    """Where the truncated-output dumps are written."""
+    override = os.environ.get(TRUNCATION_DIR_ENV)
+    return Path(override) if override else TRUNCATION_DIR
+
+
+def _ensure_truncation_dir() -> Path:
+    """The dump directory, created private (0700)."""
+    directory = _truncation_dir()
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        # `mkdir(mode=...)` is masked by the umask and does nothing when the
+        # directory already exists, so the mode is set explicitly.
+        directory.chmod(0o700)
+    except OSError:
+        pass
+    return directory
+
+
+def _purge_dumps(directory: Path) -> None:
+    """Keep the dump directory under its quota, oldest files first."""
+    try:
+        files = [p for p in directory.iterdir() if p.is_file()]
+    except OSError:
+        return
+    total = 0
+    for path in files:
+        try:
+            total += path.stat().st_size
+        except OSError:
+            pass
+    if total <= MAX_DUMP_TOTAL_BYTES:
+        return
+    for path in sorted(files, key=lambda p: p.stat().st_mtime):
+        if total <= MAX_DUMP_TOTAL_BYTES:
+            break
+        try:
+            size = path.stat().st_size
+            path.unlink()
+            total -= size
+        except OSError:
+            continue
+
+
+def _write_private(path: Path, data: bytes) -> None:
+    """Write a file that only its owner can read, from the first byte."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _read_capped(stream, limit: int) -> tuple[bytes, int]:
+    """Read a pipe, keeping at most ``limit`` bytes.
+
+    The rest is read and discarded, so the child never blocks on a full
+    pipe: the command still runs to completion, but its output cannot
+    exhaust the server's memory.
+
+    Returns ``(kept_bytes, total_bytes_seen)``.
+    """
+    kept = bytearray()
+    total = 0
+    while True:
+        chunk = stream.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if len(kept) < limit:
+            kept.extend(chunk[: limit - len(kept)])
+    return bytes(kept), total
+
+
+def _truncate(data: bytes, label: str, audit_id: str) -> tuple[str, bool, str | None]:
+    """Cut the output to MAX_OUTPUT_BYTES and dump the rest to a private file."""
+    if len(data) <= MAX_OUTPUT_BYTES:
+        return data.decode("utf-8", errors="replace"), False, None
+
+    directory = _ensure_truncation_dir()
+    _purge_dumps(directory)
+    full_path = directory / f"{audit_id}-{label}.out"
+    try:
+        _write_private(full_path, data)
+    except OSError:
+        full_path = None  # type: ignore[assignment]
+
+    head = data[:MAX_OUTPUT_BYTES].decode("utf-8", errors="replace")
+    if full_path is not None:
+        suffix = (
+            f"\n[truncated at {MAX_OUTPUT_BYTES} bytes; "
+            f"up to {MAX_DUMP_BYTES} bytes kept at {full_path}]"
+        )
+    else:
+        suffix = f"\n[truncated at {MAX_OUTPUT_BYTES} bytes]"
+    return head + suffix, True, (str(full_path) if full_path is not None else None)
+
+
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    """Kill the whole process group of a timed-out command.
+
+    The command runs in its own session (`start_new_session=True`), so the
+    group is the command and everything it started. Killing only the
+    direct child leaves the grandchildren running.
+    """
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _spawn(
+    bash: str,
+    command: str,
+    cwd_path: Path,
+    env: dict[str, str],
+    timeout_ms: int,
+) -> tuple[int, bytes, bytes, bool]:
+    """Run the command and return (exit_code, stdout, stderr, timed_out)."""
+    proc = subprocess.Popen(
+        [bash, "-lc", command],
+        cwd=str(cwd_path),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+
+    captured: dict[str, tuple[bytes, int]] = {}
+
+    def reader(stream, key: str) -> None:
+        try:
+            captured[key] = _read_capped(stream, MAX_DUMP_BYTES)
+        except (OSError, ValueError):
+            captured[key] = (b"", 0)
+
+    threads = [
+        threading.Thread(target=reader, args=(proc.stdout, "stdout"), daemon=True),
+        threading.Thread(target=reader, args=(proc.stderr, "stderr"), daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+
+    timed_out = False
+    try:
+        proc.wait(timeout=timeout_ms / 1000)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_process_group(proc)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    for thread in threads:
+        thread.join(timeout=5)
+
+    stdout = captured.get("stdout", (b"", 0))[0]
+    stderr = captured.get("stderr", (b"", 0))[0]
+    return proc.returncode if proc.returncode is not None else -9, stdout, stderr, timed_out
 
 
 def run(
@@ -177,22 +370,25 @@ def run(
     effective_roots = project_allowlist.effective_allowed_roots(
         effective_cwd, ALLOWED_CWD_ROOTS
     )
-    if not _is_under_allowed_root(effective_cwd, effective_roots):
+    # Step 5: canonicalise. `..` is collapsed and symlinks are followed, so
+    # the allowlist compares the path the command will really run in.
+    resolved_cwd = _canonical(effective_cwd)
+    if not _is_under_allowed_root(resolved_cwd, effective_roots):
         if effective_roots is None:
             allowed_msg = ", ".join(ALLOWED_CWD_ROOTS)
         else:
             allowed_msg = ", ".join(effective_roots)
         raise InvalidCwdError(
-            f"cwd not under an allowed root: {effective_cwd}; "
+            f"cwd not under an allowed root: {resolved_cwd}; "
             f"allowed: {allowed_msg}"
         )
 
-    # Step 5: existence + is_dir check.
-    cwd_path = Path(effective_cwd)
+    # Step 6: existence + is_dir check.
+    cwd_path = Path(resolved_cwd)
     if not cwd_path.exists():
-        raise InvalidCwdError(f"cwd does not exist: {effective_cwd}")
+        raise InvalidCwdError(f"cwd does not exist: {resolved_cwd}")
     if not cwd_path.is_dir():
-        raise InvalidCwdError(f"cwd is not a directory: {effective_cwd}")
+        raise InvalidCwdError(f"cwd is not a directory: {resolved_cwd}")
 
     # Build env: inherit + caller additions (caller wins)
     full_env = os.environ.copy()
@@ -206,48 +402,40 @@ def run(
     started = time.monotonic()
     try:
         with concurrency_slot():
-            completed = subprocess.run(
-                [bash, "-lc", command],
-                cwd=str(cwd_path),
-                env=full_env,
-                timeout=timeout_ms / 1000,
-                capture_output=True,
-                text=True,
+            exit_code, raw_stdout, raw_stderr, timed_out = _spawn(
+                bash, command, cwd_path, full_env, timeout_ms
             )
         duration_ms = int((time.monotonic() - started) * 1000)
         stdout, stdout_truncated, stdout_full = _truncate(
-            completed.stdout or "", "stdout", audit_id
+            raw_stdout, "stdout", audit_id
         )
         stderr, stderr_truncated, stderr_full = _truncate(
-            completed.stderr or "", "stderr", audit_id
+            raw_stderr, "stderr", audit_id
         )
         truncated = stdout_truncated or stderr_truncated
         full_path = stdout_full or stderr_full
         return ExecutionResult(
             stdout=stdout,
             stderr=stderr,
-            exit_code=completed.returncode,
+            exit_code=exit_code,
             duration_ms=duration_ms,
-            timed_out=False,
+            timed_out=timed_out,
             truncated=truncated,
             truncated_full_path=full_path,
         )
-    except subprocess.TimeoutExpired as e:
+    except subprocess.TimeoutExpired:
+        # Defensive: _spawn handles the timeout itself, but keep the branch so
+        # a timeout never escapes as an exception.
         duration_ms = int((time.monotonic() - started) * 1000)
-        stdout_raw = (e.stdout or b"").decode("utf-8", errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-        stderr_raw = (e.stderr or b"").decode("utf-8", errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
-        stdout, _, _ = _truncate(stdout_raw, "stdout", audit_id)
-        stderr, _, _ = _truncate(stderr_raw, "stderr", audit_id)
         return ExecutionResult(
-            stdout=stdout,
-            stderr=stderr,
+            stdout="",
+            stderr="",
             exit_code=-9,
             duration_ms=duration_ms,
             timed_out=True,
             truncated=False,
             truncated_full_path=None,
         )
-
 
 
 # Explicit re-export list. v0.6 added the two underscore-prefixed helpers
@@ -258,6 +446,7 @@ __all__ = [
     "DEFAULT_TIMEOUT_MS",
     "MAX_TIMEOUT_MS",
     "MAX_OUTPUT_BYTES",
+    "MAX_DUMP_BYTES",
     "BashNotFoundError",
     "InvalidCwdError",
     "ExecutionResult",

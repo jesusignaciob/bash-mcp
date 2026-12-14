@@ -6,7 +6,10 @@ token and the ASGI middleware that enforces it.
 
 Design notes:
   * **Generated once, persisted.** The token is created on the first start
-    and stored in the data directory with 0600 permissions. The operator
+    and stored in the data directory with 0600 permissions; the directory
+    itself is 0700. The token file is created with 0600 from the very
+    first moment (it is written to a temporary file and renamed into
+    place), so it is never observable by other local users. The operator
     never has to invent or handle a secret: the installer reads it from
     here and writes the `Authorization` header into the client configs.
   * **`BASH_MCP_AUTH_TOKEN` wins.** An explicit environment variable
@@ -20,7 +23,7 @@ Design notes:
 
 Token resolution order:
     1. `BASH_MCP_AUTH_TOKEN` (environment)
-    2. `<data dir>/auth_token` (persisted, 0600)
+    2. `<data dir>/auth_token` (persisted, 0600, inside a 0700 directory)
     3. generated on demand and persisted to (2)
 
 Location: $XDG_DATA_HOME/bash-mcp/auth_token (default ~/.local/share/bash-mcp/auth_token)
@@ -41,6 +44,11 @@ TOKEN_FILENAME = "auth_token"
 
 # 32 bytes of entropy, URL-safe -> ~43 characters.
 TOKEN_BYTES = 32
+
+# The data directory is private to its owner...
+DATA_DIR_MODE = 0o700
+# ...and so is the token file inside it.
+TOKEN_FILE_MODE = 0o600
 
 _UNAUTHORIZED_BODY = {
     "error": "unauthorized",
@@ -75,23 +83,84 @@ def load_token() -> str | None:
     return stored or None
 
 
+def _warn(message: str) -> None:
+    """Report a fail-soft problem on stderr without breaking the server."""
+    print(f"[bash-mcp auth] WARN: {message}", file=sys.stderr)
+
+
+def _secure_data_dir(directory: Path, *, create: bool) -> None:
+    """Make the data directory private (0700).
+
+    `mkdir(mode=...)` is masked by the umask and does nothing when the
+    directory already exists, so the mode is set explicitly afterwards.
+    """
+    if create:
+        directory.mkdir(parents=True, exist_ok=True, mode=DATA_DIR_MODE)
+    elif not directory.is_dir():
+        return
+    directory.chmod(DATA_DIR_MODE)
+
+
+def _tighten_token_file(path: Path) -> None:
+    """Tighten a token file left behind by an older version to 0600."""
+    if path.exists():
+        path.chmod(TOKEN_FILE_MODE)
+
+
+def _unlink_quietly(path: Path) -> None:
+    """Remove a file, ignoring the failure to do so."""
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _write_token_atomically(path: Path, token: str) -> None:
+    """Persist the token so it is never observable with loose permissions.
+
+    The content goes to a temporary file created with 0600 and is then
+    renamed into place: the destination only ever exists with 0600 (it is
+    never 0644 for a moment), and a crash mid-write cannot leave a
+    truncated token behind.
+    """
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, TOKEN_FILE_MODE)
+    try:
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        _unlink_quietly(tmp)
+        raise
+    with handle:
+        try:
+            # O_CREAT does not touch the mode of a leftover file.
+            os.fchmod(handle.fileno(), TOKEN_FILE_MODE)
+            handle.write(token + "\n")
+            handle.flush()
+        except BaseException:
+            _unlink_quietly(tmp)
+            raise
+    os.replace(tmp, path)
+
+
 def ensure_token() -> str:
     """Return the active token, generating and persisting one if needed."""
+    path = token_path()
     existing = load_token()
     if existing:
+        try:
+            _secure_data_dir(path.parent, create=False)
+            _tighten_token_file(path)
+        except OSError as exc:
+            _warn(f"could not tighten the permissions of {path}: {exc}")
         return existing
 
     token = secrets.token_urlsafe(TOKEN_BYTES)
-    path = token_path()
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(token + "\n", encoding="utf-8")
-        path.chmod(0o600)
+        _secure_data_dir(path.parent, create=True)
+        _write_token_atomically(path, token)
     except OSError as exc:
-        print(
-            f"[bash-mcp auth] WARN: could not persist the token at {path}: {exc}",
-            file=sys.stderr,
-        )
+        _warn(f"could not persist the token at {path}: {exc}")
     return token
 
 

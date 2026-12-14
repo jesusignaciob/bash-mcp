@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -99,3 +100,57 @@ def test_backup_paths_returns_existing_only(temp_audit_dir):
     paths = audit.backup_paths()
     assert len(paths) >= 1
     assert all(p.exists() for p in paths)
+
+
+# --- file permissions (hardening) ---
+
+
+def _mode(path: Path) -> int:
+    """Permission bits of `path` (e.g. 0o600), without the file-type bits."""
+    return path.stat().st_mode & 0o777
+
+
+def test_audit_log_is_created_with_owner_only_permissions(temp_audit_dir):
+    """The audit log holds command arguments: it must never be world-readable."""
+    audit.log({"test": 1})
+    assert _mode(temp_audit_dir) == 0o600
+
+
+def test_data_dir_is_created_with_owner_only_permissions(monkeypatch, tmp_path):
+    """A fresh data dir is created 0700 from the start."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.setattr(audit, "_AUDIT_FILE", None)
+    assert not (tmp_path / "bash-mcp").exists()
+
+    audit.log({"test": 1})
+
+    assert _mode(tmp_path / "bash-mcp") == 0o700
+
+
+def test_data_dir_is_tightened_when_it_already_exists(temp_audit_dir):
+    """A data dir left at 0755 by an older version is tightened on touch."""
+    temp_audit_dir.parent.chmod(0o755)
+
+    audit.log({"test": 1})
+
+    assert _mode(temp_audit_dir.parent) == 0o700
+
+
+def test_existing_audit_log_with_loose_permissions_is_tightened(temp_audit_dir):
+    """An audit.jsonl left at 0644 by an older version gets fixed on touch."""
+    temp_audit_dir.write_text('{"old": 1}\n', encoding="utf-8")
+    temp_audit_dir.chmod(0o644)
+
+    audit.log({"new": 2})
+
+    assert _mode(temp_audit_dir) == 0o600
+
+
+def test_rotated_backup_is_owner_only(temp_audit_dir):
+    """Rotated backups keep the owner-only mode."""
+    for i in range(20):
+        audit.log({"i": i, "padding": "x" * 60})
+
+    backup = temp_audit_dir.with_suffix(temp_audit_dir.suffix + ".1")
+    assert backup.exists()
+    assert _mode(backup) == 0o600

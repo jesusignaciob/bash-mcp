@@ -115,7 +115,7 @@ def main():
     section("bash_mcp_status")
     # ============================================================
     status = call_tool(sid, "bash_mcp_status")
-    check("version is 1.0.0", status.get("version") == "1.0.0", f"got {status.get('version')}")
+    check("version is 1.0.1", status.get("version") == "1.0.1", f"got {status.get('version')}")
     check("17 tools registered", len(status.get("tools", [])) == 17, f"got {len(status.get('tools', []))}")
     check("tools include bash_mcp_classify", "bash_mcp_classify" in status["tools"])
     check("tools include the v0.11 tools",
@@ -160,7 +160,7 @@ def main():
     cases = [
         ("echo hi", "safe", True, True),
         ("ls -la /tmp", "safe", True, True),
-        ("sudo apt update", "dangerous", False, True),
+        ("sudo apt update", "reject", False, False),
         ("kill -9 1", "dangerous", False, True),
         ("rm -rf /", "reject", False, False),
         ("chmod -R 777 /etc/", "reject", False, False),

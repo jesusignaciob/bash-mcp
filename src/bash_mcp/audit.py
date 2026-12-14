@@ -41,6 +41,18 @@ GZIP_THRESHOLD_BYTES: int = int(
     os.environ.get("BASH_MCP_AUDIT_GZIP_THRESHOLD_BYTES", str(DEFAULT_GZIP_THRESHOLD_BYTES))
 )
 
+# Hard limits on a single read-back. The log can reach MAX_AUDIT_BYTES
+# (25 MB by default): a caller asking for max_entries=10**9 would
+# otherwise pull the whole file into memory and return it in one response.
+MAX_READ_ENTRIES: int = int(os.environ.get("BASH_MCP_AUDIT_MAX_READ_ENTRIES", "5000"))
+MIN_READ_ENTRIES: int = 1
+
+# File permissions (hardening): the audit log records command arguments
+# and environment data, so neither the log, nor its archives, nor the
+# directory holding them may be readable by other local users.
+_DIR_MODE = 0o700
+_FILE_MODE = 0o600
+
 # Thread-safety: FastMCP runs tools in a thread pool; multiple threads may
 # call log() concurrently. One lock guards both rotation and append.
 _AUDIT_LOCK = threading.Lock()
@@ -55,12 +67,37 @@ def _audit_path() -> Path:
 _AUDIT_FILE: Path | None = None
 
 
+def _chmod(path: Path, mode: int) -> None:
+    """Best-effort chmod. Never raises: hardening must not break the log."""
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def _harden_backups(path: Path) -> None:
+    """Tighten every existing backup to 0600.
+
+    Rotation only renames files (which preserves their mode), but the
+    archives written by an older version - and the gzip pass - may still
+    be world-readable.
+    """
+    for n in range(1, BACKUP_COUNT + 1):
+        for suffix in ("", ".gz"):
+            candidate = path.with_suffix(path.suffix + f".{n}{suffix}")
+            if candidate.exists():
+                _chmod(candidate, _FILE_MODE)
+
+
 def _ensure_path() -> Path:
     """Resolve the audit log path, creating the parent dir on first call."""
     global _AUDIT_FILE
     if _AUDIT_FILE is None:
         p = _audit_path()
         p.parent.mkdir(parents=True, exist_ok=True)
+        # mkdir() applies the umask (0755 by default); the data dir holds
+        # the audit log and the session store, so keep it owner-only.
+        _chmod(p.parent, _DIR_MODE)
         _AUDIT_FILE = p
     return _AUDIT_FILE
 
@@ -76,6 +113,7 @@ def backup_paths() -> list[Path]:
     v0.7: prefers .gz over plaintext when both exist (gzip supersedes).
     """
     p = _ensure_path()
+    _harden_backups(p)
     out: list[Path] = []
     for n in range(1, BACKUP_COUNT + 1):
         gz = p.with_suffix(p.suffix + f".{n}.gz")
@@ -134,6 +172,10 @@ def _rotate_if_needed(path: Path) -> None:
     if GZIP_THRESHOLD_BYTES > 0:
         _gzip_pass(path)
 
+    # The shift preserved the mode of the renamed files, but archives
+    # written by an older version (or by the gzip pass) may be loose.
+    _harden_backups(path)
+
 
 def _gzip_pass(path: Path) -> None:
     """Gzip any plaintext backup whose size exceeds GZIP_THRESHOLD_BYTES.
@@ -177,6 +219,9 @@ def _gzip_pass(path: Path) -> None:
                     if not chunk:
                         break
                     f_out.write(chunk)
+            # gzip.open() creates the archive with the default umask
+            # (0644): it holds the same content as the plaintext log.
+            _chmod(gz_path, _FILE_MODE)
             backup.unlink()
         except OSError as e:
             print(
@@ -200,6 +245,7 @@ def read_backup_path(n: int) -> Path | None:
         Path to the existing file, or None if no such backup.
     """
     p = _ensure_path()
+    _harden_backups(p)
     if n == 0:
         return p if p.exists() else None
     for suffix in (f".{n}.gz", f".{n}"):
@@ -207,6 +253,19 @@ def read_backup_path(n: int) -> Path | None:
         if candidate.exists():
             return candidate
     return None
+
+
+def clamp_max_entries(max_entries: int) -> int:
+    """Clamp a caller-supplied entry limit into [1, MAX_READ_ENTRIES].
+
+    Exposed so a caller (e.g. the `bash_mcp_audit_read` tool) can report
+    the effective limit without re-implementing the rule.
+    """
+    try:
+        requested = int(max_entries)
+    except (TypeError, ValueError):
+        return MAX_READ_ENTRIES
+    return max(MIN_READ_ENTRIES, min(requested, MAX_READ_ENTRIES))
 
 
 def read_backup(
@@ -220,7 +279,8 @@ def read_backup(
         n: 0 = current; 1..BACKUP_COUNT = rotated. Returns [] if no
             such backup exists.
         max_entries: hard cap (default 1000). Stops reading after this
-            many lines even if more are available.
+            many lines even if more are available. The effective limit is
+            clamped to [1, MAX_READ_ENTRIES] (see `clamp_max_entries`).
         tool_filter: optional; only include entries whose "tool" matches.
 
     Returns:
@@ -238,6 +298,7 @@ def read_backup(
         opener = gzip.open
     else:
         opener = lambda p, mode: open(p, mode, encoding="utf-8")
+    limit = clamp_max_entries(max_entries)
     entries: list[dict] = []
     try:
         with opener(path, "rt") as f:
@@ -256,7 +317,7 @@ def read_backup(
                 if tool_filter is not None and entry.get("tool") != tool_filter:
                     continue
                 entries.append(entry)
-                if len(entries) >= max_entries:
+                if len(entries) >= limit:
                     break
     except OSError as e:
         print(f"[bash-mcp audit] WARN: could not read {path}: {e}", file=sys.stderr)
@@ -278,7 +339,17 @@ def log(entry: dict) -> None:
             path = _ensure_path()
             _rotate_if_needed(path)
             line = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
-            with path.open("a", encoding="utf-8") as f:
+            # Create the log with 0600 (os.open honours the mode
+            # argument) and fchmod the open descriptor, so a log left at
+            # 0644 by an older version is tightened before we append.
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, _FILE_MODE)
+            try:
+                os.fchmod(fd, _FILE_MODE)
+                f = os.fdopen(fd, "a", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with f:
                 f.write(line + "\n")
     except OSError as e:
         print(f"[bash-mcp audit] WARN: failed to write audit log: {e}", file=sys.stderr)

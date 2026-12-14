@@ -37,6 +37,13 @@ from pathlib import Path
 
 SCHEMA_VERSION = 2
 
+# File permissions (hardening): the store keeps session and shared-env
+# variables in plaintext (the env_json column), so neither the database,
+# nor its SQLite sidecars, nor the directory holding them may be readable
+# by other local users.
+_DIR_MODE = 0o700
+_FILE_MODE = 0o600
+
 # Values of BASH_MCP_SESSION_PERSIST that mean "off".
 _FALSY = {"0", "false", "no", "off"}
 
@@ -111,6 +118,53 @@ def _warn(message: str) -> None:
     print(f"[bash-mcp sessions] WARN: {message}", file=sys.stderr)
 
 
+def _chmod(path: Path, mode: int) -> None:
+    """Best-effort chmod. Never raises: hardening must not break the store."""
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def _xdg_base() -> Path:
+    """The XDG data root the managed data dir lives in."""
+    xdg = os.environ.get("XDG_DATA_HOME")
+    return Path(xdg) if xdg else Path.home() / ".local" / "share"
+
+
+def _ensure_parent_dir(path: Path) -> None:
+    """Create the directory that holds `path`, owner-only.
+
+    A pre-existing directory is tightened to 0700 only when it is the
+    managed data dir ($XDG_DATA_HOME/bash-mcp) or one we created here: a
+    user-supplied `BASH_MCP_SESSION_DB_PATH` may point into a shared
+    directory, and tightening that would break other users.
+    """
+    parent = path.parent
+    try:
+        existed = parent.is_dir()
+    except OSError:
+        existed = False
+    parent.mkdir(parents=True, exist_ok=True)
+    if existed and parent != _xdg_base() / "bash-mcp":
+        return
+    _chmod(parent, _DIR_MODE)
+
+
+def _secure_db_files(path: Path) -> None:
+    """Force 0600 on the database file and its SQLite sidecars.
+
+    SQLite creates the -wal/-shm files itself (in WAL mode) and they may
+    not exist yet, so a missing sidecar is not an error.
+    """
+    for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
+        try:
+            if candidate.exists():
+                _chmod(candidate, _FILE_MODE)
+        except OSError:
+            pass
+
+
 @contextmanager
 def _db():
     """Open a connection, create the schema, and always close it.
@@ -118,18 +172,25 @@ def _db():
     The caller is responsible for handling `sqlite3.Error` / `OSError`.
     """
     conn = None
+    path = None
     try:
         path = db_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_parent_dir(path)
         conn = sqlite3.connect(str(path), timeout=5.0)
+        # SQLite creates the file itself (0644 by default): tighten it,
+        # plus the -wal/-shm sidecars it manages.
+        _secure_db_files(path)
         with conn:
             conn.execute(_CREATE_TABLE)
             conn.execute(_CREATE_SHARED_ENVS)
             conn.execute(_CREATE_SESSION_BINDINGS)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            _secure_db_files(path)
             yield conn
     finally:
         if conn is not None:
+            if path is not None:
+                _secure_db_files(path)
             conn.close()
 
 

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import importlib
+import os
 import threading
 import time
 
@@ -114,3 +117,73 @@ def test_bounded_semaphore_detects_bug():
 def test_max_concurrent_default_is_eight():
     """Default MAX_CONCURRENT is 8 (per design decision)."""
     assert concurrency.MAX_CONCURRENT == 8
+
+
+# --- BASH_MCP_MAX_CONCURRENT hardening (v0.8.1) ---
+#
+# MAX_CONCURRENT is read at import time, so these tests reload the
+# module with a patched environment variable and restore the original
+# state afterwards.
+
+
+@contextlib.contextmanager
+def _reloaded_concurrency(value: str | None):
+    """Reload `bash_mcp.concurrency` with BASH_MCP_MAX_CONCURRENT patched.
+
+    `value=None` means "unset the variable". The original env value and
+    the module state are restored on the way out, even if the reload
+    raises (which is exactly what a non-integer value used to do).
+    """
+    old = os.environ.get("BASH_MCP_MAX_CONCURRENT")
+    try:
+        if value is None:
+            os.environ.pop("BASH_MCP_MAX_CONCURRENT", None)
+        else:
+            os.environ["BASH_MCP_MAX_CONCURRENT"] = value
+        yield importlib.reload(concurrency)
+    finally:
+        if old is None:
+            os.environ.pop("BASH_MCP_MAX_CONCURRENT", None)
+        else:
+            os.environ["BASH_MCP_MAX_CONCURRENT"] = old
+        importlib.reload(concurrency)
+
+
+def _slot_is_acquirable(mod, timeout: float = 2.0) -> bool:
+    """True if a slot can be acquired within `timeout` (False == deadlock)."""
+    acquired = threading.Event()
+
+    def worker() -> None:
+        with mod.slot():
+            acquired.set()
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    return acquired.wait(timeout)
+
+
+def test_zero_max_concurrent_is_clamped_to_one() -> None:
+    """BASH_MCP_MAX_CONCURRENT=0 must not deadlock every tool call.
+
+    A semaphore with zero permits blocks in acquire() forever, so every
+    tool call would hang with no timeout and no error.
+    """
+    with _reloaded_concurrency("0") as mod:
+        assert mod.MAX_CONCURRENT == 1
+        assert _slot_is_acquirable(mod)
+
+
+def test_negative_max_concurrent_is_clamped_to_one() -> None:
+    """A negative value must be clamped, not raise ValueError at import."""
+    with _reloaded_concurrency("-4") as mod:
+        assert mod.MAX_CONCURRENT == 1
+        assert _slot_is_acquirable(mod)
+
+
+def test_non_integer_max_concurrent_falls_back_to_default(capsys) -> None:
+    """A non-integer value must not break the import: default 8 + warning."""
+    with _reloaded_concurrency("not-a-number") as mod:
+        assert mod.MAX_CONCURRENT == 8
+        err = capsys.readouterr().err
+        assert "WARN" in err
+        assert "BASH_MCP_MAX_CONCURRENT" in err

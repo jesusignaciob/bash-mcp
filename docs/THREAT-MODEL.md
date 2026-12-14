@@ -21,10 +21,10 @@ with an AI in the loop** — the highest-value target on the machine.
 |---|---|---|
 | The WSL user's shell | Arbitrary code execution as that user | `bash -lc` subprocess |
 | The bearer token | Grants access to the command surface | `~/.local/share/bash-mcp/auth_token` (0600) and the client config |
-| Session state (`cwd`, `env`) | Can carry secrets (tokens, API keys) | `~/.local/share/bash-mcp/sessions.db` (SQLite) |
-| Audit log | The only record of what was executed | `~/.local/share/bash-mcp/audit.jsonl` |
+| Session state (`cwd`, `env`) | Can carry secrets (tokens, API keys) | `~/.local/share/bash-mcp/sessions.db` (SQLite, 0600) |
+| Audit log | The only record of what was executed | `~/.local/share/bash-mcp/audit.jsonl` (0600) |
 | The Windows host filesystem | Reachable through `/mnt/c` | The WSL mount |
-| The denylist policy | The actual safety floor | `src/bash_mcp/safety.py` |
+| The denylist policy | The guard against destructive commands | `src/bash_mcp/safety.py` |
 
 ## 3. Actors
 
@@ -57,7 +57,9 @@ with an AI in the loop** — the highest-value target on the machine.
 - **B2 — tool surface.** What a tool may do. `bash_run_command` is, by
   design, unrestricted; the guardrails live at B3.
 - **B3 — policy.** The HARD/SOFT denylist in `safety.py`. This is the
-  server-side floor and the only one that cannot be bypassed by the client.
+  server-side floor: it is applied to every command, in the server, and
+  the client cannot switch it off. It is analysed at the argument level,
+  so the order or the spelling of a flag does not get around it.
 - **B4 — persistent state.** Who can read or alter the session store and the
   audit log.
 
@@ -75,7 +77,7 @@ with an AI in the loop** — the highest-value target on the machine.
 
 | Threat | Mitigation | Residual risk |
 |---|---|---|
-| A caller changes the command that gets executed | The denylist is applied server-side to every command; HARD patterns cannot be bypassed by the client | The agent can still run any command the denylist does not match. The denylist is a blacklist — it is a floor, not a sandbox. |
+| A caller changes the command that gets executed | The denylist is applied server-side to every command and is analysed at the argument level, so the order or the spelling of a flag does not matter | The agent can still run any command the denylist does not match. The denylist is a blacklist — it is a floor, not a sandbox. See §8 for what it does not stop. |
 | A caller edits the session store | The store lives in the user's data directory | Any same-user process can edit the SQLite file. Accepted (same reasoning as above) |
 | A caller edits the audit log to hide what happened | The log is append-only by convention | **No integrity protection**: no hash chain, no signature, no remote shipping. An attacker with write access can rewrite history. Mitigation today is only file permissions. Recommended next: ship the log (Loki/CloudWatch) so a copy exists outside the host. |
 | A caller tampers with the bearer token file | 0600 permissions; the token is regenerated only when absent | A same-user process can replace the token and capture the next client connection that trusts it |
@@ -99,7 +101,7 @@ with an AI in the loop** — the highest-value target on the machine.
 | Threat | Mitigation | Residual risk |
 |---|---|---|
 | One long command freezes the server | Since 1.0 the tool bodies run in a worker thread, so the event loop stays free (measured: three 2-second commands on three sessions finish in 2.02 s instead of 6.04 s) | The MCP streamable-http transport serializes messages **within one session**: concurrent tool calls on the *same* session can queue or stall. Use separate sessions, or serialize the calls |
-| A runaway subprocess | Per-command timeout (30 s default, 10 min cap), output truncation (50 KB) | A command that ignores SIGTERM runs until the timeout kills it |
+| A runaway subprocess | Per-command timeout (30 s default, 10 min cap), output truncation (50 KB) | The timeout kills the command's whole process group with SIGKILL. A process that leaves the group on purpose (`setsid`) is not covered |
 | Too many concurrent subprocesses | The executor's semaphore (8) | — |
 | A caller floods the endpoint | The bearer token plus the loopback bind | A same-user process can still flood it |
 
@@ -107,8 +109,8 @@ with an AI in the loop** — the highest-value target on the machine.
 
 | Threat | Mitigation | Residual risk |
 |---|---|---|
-| The agent runs something the user would not | HARD denylist (`rm -rf /`, `dd of=/dev/sd*`, fork bombs…) — not bypassable, even with `dangerous=true` | The denylist is finite. It cannot enumerate every harmful command; a determined agent can find a gap |
-| The client-side hook is bypassed | The hook (deny PowerShell shapes that break against WSL) is **advisory**: it lives in the client, so a modified or malicious client ignores it | **The server-side denylist is the only real floor.** The hook is a usability guard, not a security control |
+| The agent runs something the user would not | HARD denylist (`rm -rf /`, `dd of=/dev/sd*`, fork bombs…) — always rejected, and `dangerous=true` cannot turn a rejection into an execution | The denylist is finite. It cannot enumerate every harmful command; a determined agent can find a gap. See §8 |
+| The client-side hook is bypassed | The hook (deny PowerShell shapes that break against WSL) is **advisory**: it lives in the client, so a modified or malicious client ignores it | **The server-side denylist is the only floor the server enforces.** The hook is a usability guard, not a security control |
 | The agent escalates from WSL to Windows | `/mnt/c` is mounted and writable by the WSL user | **Not mitigated.** bash-mcp runs as a user that can write the Windows filesystem. Treat any agent with bash-mcp access as having write access to `/mnt/c` |
 | A shared environment leaks a secret into another session | The shared env is applied only to the sessions that subscribed to it | An agent can bind any session to any shared env it can name |
 
@@ -130,8 +132,35 @@ with an AI in the loop** — the highest-value target on the machine.
 4. **Per-tool scopes** in the token (e.g. read-only tokens that cannot call
    `bash_run_command` at all).
 
-## 8. Change log
+## 8. What the denylist does not stop
+
+The denylist is a **guard against destructive commands**, not a sandbox. It
+is applied in the server, it is analysed at the argument level, and it
+refuses the operations it knows about however they are spelled. It is not
+a containment boundary, and the following are **not mitigated**:
+
+| Route | Why it gets through |
+|---|---|
+| A script written to disk and then run (`printf '…' > /tmp/x.sh && bash /tmp/x.sh`) | The payload is in a file, not in the command line. Blocking every interpreter would break the tool's purpose, so script files stay allowed |
+| An inline payload of an interpreter that is not a shell (`python3 -c '…'`, `perl -e '…'`, `node -e '…'`) | Only the shell family is refused an inline payload, because the shell is the language the tool already speaks. The others are arbitrary code either way |
+| A compiled binary, or anything the agent builds | Not on the list, and no denylist can enumerate it |
+| `PATH` and the environment the agent can change | The command inherits the server's environment; the agent can also set `env` per call |
+| `/mnt/c` | Writable by the WSL user. This is the widest blast radius of the whole thing |
+| The user's own privileges | The server runs as the WSL user. `sudo` is refused, but the user can start a root shell outside bash-mcp |
+| The audit log's integrity | It is a record, not an attestation. Anyone with write access can rewrite it |
+| `/tmp/bash-mcp` dumps | They hold command output. They are `0600` in a `0700` directory, capped and purged, but they are still files on disk |
+
+**What actually bounds the damage** is the bearer token and the loopback
+bind: whoever reaches the endpoint can run commands as the WSL user, and
+the denylist is the second line, not the first.
+
+If you need a real containment boundary, the options are a container, a
+separate unprivileged user, or a read-only token that cannot call
+`bash_run_command` at all.
+
+## 9. Change log
 
 | Date | Change |
 |---|---|
 | 2026-12-13 | First version, written for the 1.0.0 release. |
+| 2026-12-13 | Updated for 1.0.1: the hard floor is now analysed at the argument level, `sudo` moved to it, and §8 states what it does not stop. |

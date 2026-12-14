@@ -72,9 +72,11 @@ command-execution surface:
   compared in constant time.
 - **Loopback only** by default.
 - **A server-side denylist.** HARD patterns (`rm -rf /`, `dd of=/dev/sd*`,
-  fork bombs) cannot be bypassed by any client; SOFT ones need
-  `dangerous=true`. `bash_mcp_classify` tells you the verdict before you
-  run anything.
+  fork bombs) are always rejected, and `dangerous=true` cannot turn a
+  rejection into an execution; SOFT ones need `dangerous=true`. The rules
+  are matched at the argument level, so reordering the flags does not get
+  around them. `bash_mcp_classify` tells you the verdict before you run
+  anything.
 - **An audit log** of every call, with rotation and gzip compression.
 - **Secrets are not echoed.** Shared-environment values are applied to the
   commands but never returned, and the audit trail records environment

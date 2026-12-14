@@ -197,6 +197,39 @@ def echo(message: str) -> str:
     return message
 
 
+def _audit_failure(
+    *,
+    tool: str,
+    args: dict,
+    classification: dict,
+    error_code: str,
+    audit_id: str,
+    reason: str,
+) -> None:
+    """Record a failed call so the audit_id the caller gets resolves.
+
+    A caller that is handed an `audit_id` must be able to find it in the
+    log. Before v1.0.1 the rejection paths returned an id that was never
+    written, so the attempts that bounced off the allowlist left no trace.
+    """
+    audit.log({
+        "ts": audit_id.split("-")[0] if "-" in audit_id else "",
+        "audit_id": audit_id,
+        "tool": tool,
+        "args": args,
+        "classification": classification,
+        "outcome": "FAILED",
+        "error_code": error_code,
+        "reason": reason,
+        "exit_code": -1,
+        "duration_ms": 0,
+        "stdout_bytes": 0,
+        "stderr_bytes": 0,
+        "timed_out": False,
+        "truncated": False,
+    })
+
+
 @mcp.tool
 @_offloaded
 def bash_run_command(
@@ -234,8 +267,10 @@ def bash_run_command(
     """
     audit_id = audit.new_audit_id()
 
-    # Step 1: classify
-    cls: Classification = classify(command)
+    # Step 1: classify. The cwd is passed so a relative target
+    # (`rm -rf ../..`) is resolved against the directory the command
+    # would really run in.
+    cls: Classification = classify(command, cwd=cwd)
     if cls.cls == Class.REJECT:
         audit.log({
             "ts": audit_id.split("-")[0] if "-" in audit_id else "",
@@ -294,6 +329,15 @@ def bash_run_command(
             audit_id=audit_id,
         )
     except BashNotFoundError as e:
+        _audit_failure(
+            tool="bash_run_command",
+            args={"command": command, "cwd": cwd, "timeout_ms": timeout_ms,
+                  "env_keys": sorted((env or {}).keys()), "dangerous": dangerous},
+            classification=cls.to_dict(),
+            error_code="BASH_NOT_FOUND",
+            audit_id=audit_id,
+            reason=str(e),
+        )
         return make_error_response(
             code="BASH_NOT_FOUND",
             message=str(e),
@@ -301,6 +345,15 @@ def bash_run_command(
             audit_id=audit_id,
         )
     except InvalidCwdError as e:
+        _audit_failure(
+            tool="bash_run_command",
+            args={"command": command, "cwd": cwd, "timeout_ms": timeout_ms,
+                  "env_keys": sorted((env or {}).keys()), "dangerous": dangerous},
+            classification=cls.to_dict(),
+            error_code="INVALID_CWD",
+            audit_id=audit_id,
+            reason=str(e),
+        )
         return make_error_response(
             code="INVALID_CWD",
             message=str(e),
@@ -308,6 +361,15 @@ def bash_run_command(
             audit_id=audit_id,
         )
     except ValueError as e:
+        _audit_failure(
+            tool="bash_run_command",
+            args={"command": command, "cwd": cwd, "timeout_ms": timeout_ms,
+                  "env_keys": sorted((env or {}).keys()), "dangerous": dangerous},
+            classification=cls.to_dict(),
+            error_code="INVALID_ARGUMENT",
+            audit_id=audit_id,
+            reason=str(e),
+        )
         return make_error_response(
             code="INVALID_ARGUMENT",
             message=str(e),
@@ -587,6 +649,14 @@ def bash_mcp_session_fork(
     try:
         state = session_fork(session_id, name=name, cwd=cwd)
     except InvalidCwdError as e:
+        _audit_failure(
+            tool="bash_mcp_session_fork",
+            args={"session_id": session_id, "name": name, "cwd": cwd},
+            classification={"class": "safe", "matched_pattern": None, "pattern_index": None},
+            error_code="INVALID_CWD",
+            audit_id=audit_id,
+            reason=str(e),
+        )
         return make_error_response(
             code="INVALID_CWD",
             message=str(e),
@@ -594,6 +664,14 @@ def bash_mcp_session_fork(
             audit_id=audit_id,
         )
     except ValueError as e:
+        _audit_failure(
+            tool="bash_mcp_session_fork",
+            args={"session_id": session_id, "name": name, "cwd": cwd},
+            classification={"class": "safe", "matched_pattern": None, "pattern_index": None},
+            error_code="INVALID_ARGUMENT",
+            audit_id=audit_id,
+            reason=str(e),
+        )
         return make_error_response(
             code="INVALID_ARGUMENT",
             message=str(e),
@@ -981,6 +1059,14 @@ def bash_mcp_session_create(
     try:
         state = session_create(name=name, cwd=cwd)
     except InvalidCwdError as e:
+        _audit_failure(
+            tool="bash_mcp_session_create",
+            args={"name": name, "cwd": cwd},
+            classification={"class": "safe", "matched_pattern": None, "pattern_index": None},
+            error_code="INVALID_CWD",
+            audit_id=audit_id,
+            reason=str(e),
+        )
         return make_error_response(
             code="INVALID_CWD",
             message=str(e),
@@ -988,6 +1074,14 @@ def bash_mcp_session_create(
             audit_id=audit_id,
         )
     except ValueError as e:
+        _audit_failure(
+            tool="bash_mcp_session_create",
+            args={"name": name, "cwd": cwd},
+            classification={"class": "safe", "matched_pattern": None, "pattern_index": None},
+            error_code="INVALID_ARGUMENT",
+            audit_id=audit_id,
+            reason=str(e),
+        )
         return make_error_response(
             code="INVALID_ARGUMENT",
             message=str(e),
@@ -1069,7 +1163,7 @@ def bash_mcp_session_run(
     session_cwd, session_env, shared_env_name = env_bundle
 
     # Step 2: classify (same rules as bash_run_command).
-    cls: Classification = classify(command)
+    cls: Classification = classify(command, cwd=session_cwd)
     if cls.cls == Class.REJECT:
         audit.log({
             "ts": audit_id.split("-")[0] if "-" in audit_id else "",
@@ -1142,6 +1236,15 @@ def bash_mcp_session_run(
             audit_id=audit_id,
         )
     except BashNotFoundError as e:
+        _audit_failure(
+            tool="bash_mcp_session_run",
+            args={"session_id": session_id, "command": command,
+                  "timeout_ms": timeout_ms, "dangerous": dangerous},
+            classification=cls.to_dict(),
+            error_code="BASH_NOT_FOUND",
+            audit_id=audit_id,
+            reason=str(e),
+        )
         return make_error_response(
             code="BASH_NOT_FOUND",
             message=str(e),
@@ -1149,13 +1252,31 @@ def bash_mcp_session_run(
             audit_id=audit_id,
         )
     except InvalidCwdError as e:
+        _audit_failure(
+            tool="bash_mcp_session_run",
+            args={"session_id": session_id, "command": command,
+                  "timeout_ms": timeout_ms, "dangerous": dangerous},
+            classification=cls.to_dict(),
+            error_code="INVALID_CWD",
+            audit_id=audit_id,
+            reason=str(e),
+        )
         return make_error_response(
             code="INVALID_CWD",
             message=str(e),
-            hint=_hint_for_invalid_cwd(session_cwd),
+            hint=_hint_for_invalid_cwd(cwd or session_cwd),
             audit_id=audit_id,
         )
     except ValueError as e:
+        _audit_failure(
+            tool="bash_mcp_session_run",
+            args={"session_id": session_id, "command": command,
+                  "timeout_ms": timeout_ms, "dangerous": dangerous},
+            classification=cls.to_dict(),
+            error_code="INVALID_ARGUMENT",
+            audit_id=audit_id,
+            reason=str(e),
+        )
         return make_error_response(
             code="INVALID_ARGUMENT",
             message=str(e),
@@ -1281,7 +1402,9 @@ def bash_mcp_audit_read(
         backup_index: 0 = current `audit.jsonl`; 1..N = rotated backup N
             (most recent is 1, oldest kept is `BACKUP_COUNT`).
         max_entries: hard cap on returned list (default 1000). Read stops
-            after this many matching entries.
+            after this many matching entries. The value is clamped into
+            [1, 5000] whatever the caller passes, and the clamp is
+            reported back in the audit entry.
         tool_filter: optional tool name to filter by (e.g. "bash_run_command",
             "bash_mcp_classify"). Exact match, case-sensitive.
 
@@ -1294,6 +1417,10 @@ def bash_mcp_audit_read(
     Audited as `tool="bash_mcp_audit_read" outcome="READ"`.
     """
     audit_id = audit.new_audit_id()
+
+    # The caller-supplied limit is clamped: this tool must not be able to
+    # pull the whole log into a single response.
+    effective_max = audit.clamp_max_entries(max_entries)
 
     path = audit.read_backup_path(backup_index)
     if path is None:
@@ -1308,7 +1435,7 @@ def bash_mcp_audit_read(
         )
 
     entries = audit.read_backup(
-        backup_index, max_entries=max_entries, tool_filter=tool_filter
+        backup_index, max_entries=effective_max, tool_filter=tool_filter
     )
     fmt = "gzip" if path.suffix == ".gz" else "plaintext"
     audit.log({
@@ -1317,7 +1444,7 @@ def bash_mcp_audit_read(
         "tool": "bash_mcp_audit_read",
         "args": {
             "backup_index": backup_index,
-            "max_entries": max_entries,
+            "max_entries": effective_max,
             "tool_filter": tool_filter,
         },
         "outcome": "READ",

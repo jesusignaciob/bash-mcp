@@ -29,10 +29,19 @@ Design notes:
   * Allowed paths may be non-existent — existence is checked separately
     in ``executor.run``.
 
-* **Fail-soft.** Malformed TOML, unknown ``mode``, or ``allowed_roots``
+* **Fail-soft.** Malformed TOML (syntax error) or ``allowed_roots``
   that isn't a list of strings → emit a stderr warning and return
   ``None`` (i.e. fall back to the global allowlist). The server must
   not crash because a project's TOML has a typo.
+
+* **Fail-CLOSED on an invalid ``mode``.** A ``mode`` that is present
+  but unrecognised (a typo like ``"Replace"``, or a non-string like
+  ``mode = 1``) is a broken *confinement* directive. Falling back to
+  the default ``"extend"`` would silently KEEP the global roots
+  ($HOME, /tmp, /home, ...) and widen the project, so the project is
+  locked out instead (no cwd is allowed) — the same semantics as
+  ``mode = "replace"`` with an empty ``allowed_roots``. A *missing*
+  ``mode`` key is not a defect and keeps the default (``"extend"``).
 
 * **Process-lifetime cache.** Keyed on ``(start_dir_str, mtime_ns)``
   so editing the TOML invalidates the cached result automatically;
@@ -136,12 +145,34 @@ def _walk_up_for_allowlist(start_dir: Path) -> tuple[Path | None, int]:
     return None, -1
 
 
+def _lockout_allowlist(config_path: Path) -> ProjectAllowlist:
+    """Build the fail-closed allowlist for a project with a broken config.
+
+    The semantics are identical to ``mode = "replace"`` with an empty
+    ``allowed_roots`` list: the project is confined to nothing, so
+    ``effective_allowed_roots`` returns ``()`` — an EMPTY TUPLE, not
+    ``None``. ``None`` means "fall back to the global allowlist", which
+    is exactly the fail-open behaviour this guards against.
+    """
+    toml_dir = config_path.parent.resolve()
+    return ProjectAllowlist(
+        config_path=str(config_path.resolve()),
+        mode="replace",
+        allowed_roots=(),
+        toml_dir=str(toml_dir),
+    )
+
+
 def _parse_toml(config_path: Path) -> ProjectAllowlist | None:
     """Parse ``config_path`` into a ``ProjectAllowlist``.
 
-    Returns ``None`` on any parse error / invalid schema; in that case a
-    warning is written to stderr and the caller falls back to the
-    global allowlist.
+    Returns ``None`` on a parse error (malformed TOML) or an invalid
+    ``allowed_roots`` schema; in that case a warning is written to
+    stderr and the caller falls back to the global allowlist.
+
+    An invalid ``mode`` value does NOT return ``None`` — that would
+    fail open. It returns a lockout allowlist (see
+    ``_lockout_allowlist``) so the project is confined to nothing.
     """
     try:
         with open(config_path, "rb") as f:
@@ -163,23 +194,34 @@ def _parse_toml(config_path: Path) -> ProjectAllowlist | None:
         return None
 
     # --- mode (default "extend") ---
+    #
+    # A MISSING `mode` key is not a defect: the default ("extend") is
+    # used. But a mode that IS present and unrecognised (a typo like
+    # "Replace", or a non-string like `mode = 1`) is a broken
+    # CONFINEMENT directive. Falling back to "extend" would silently
+    # KEEP the global allowlist ($HOME, /tmp, ...) and widen the
+    # project, so we fail CLOSED: the project is locked out (no cwd is
+    # allowed) — the same semantics as `mode = "replace"` with an
+    # empty `allowed_roots`.
     mode_raw = data.get("mode", DEFAULT_MODE)
-    if not isinstance(mode_raw, str):
+    if "mode" not in data:
+        mode = DEFAULT_MODE
+    elif not isinstance(mode_raw, str):
         print(
             f"[bash-mcp project_allowlist] WARN: {config_path} `mode` must be "
-            f"a string, got {type(mode_raw).__name__}. Using default "
-            f"{DEFAULT_MODE!r}.",
+            f"a string, got {type(mode_raw).__name__} ({mode_raw!r}). "
+            f"Locking out the project (no cwd is allowed).",
             file=sys.stderr,
         )
-        mode = DEFAULT_MODE
+        return _lockout_allowlist(config_path)
     elif mode_raw not in VALID_MODES:
         print(
             f"[bash-mcp project_allowlist] WARN: {config_path} `mode` "
-            f"{mode_raw!r} is not one of {VALID_MODES}. Using default "
-            f"{DEFAULT_MODE!r}.",
+            f"{mode_raw!r} is not one of {VALID_MODES}. Locking out the "
+            f"project (no cwd is allowed).",
             file=sys.stderr,
         )
-        mode = DEFAULT_MODE
+        return _lockout_allowlist(config_path)
     else:
         mode = mode_raw
 

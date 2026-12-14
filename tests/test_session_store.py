@@ -8,6 +8,9 @@ persistence", never to a crash.
 
 from __future__ import annotations
 
+import sqlite3
+from pathlib import Path
+
 import pytest
 
 from bash_mcp import session_store
@@ -210,3 +213,72 @@ def test_delete_session_also_removes_its_binding():
     session_store.delete(SID)
 
     assert session_store.load_bindings() == {}
+
+
+# --- file permissions (hardening) ---
+
+
+def _mode(path: Path) -> int:
+    """Permission bits of `path` (e.g. 0o600), without the file-type bits."""
+    return path.stat().st_mode & 0o777
+
+
+@pytest.fixture
+def xdg_data_home(monkeypatch, tmp_path):
+    """Point the store at a throwaway XDG data home (no DB path override)."""
+    monkeypatch.delenv("BASH_MCP_SESSION_DB_PATH", raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    return tmp_path
+
+
+def test_session_db_is_created_with_owner_only_permissions(xdg_data_home):
+    """sessions.db stores env values in plaintext: it must be 0600."""
+    session_store.save(SID, "demo", "/tmp", {"FOO": "bar"}, 100.0, 200.0)
+
+    db = xdg_data_home / "bash-mcp" / "sessions.db"
+    assert db.exists()
+    assert _mode(db) == 0o600
+
+
+def test_session_data_dir_is_owner_only(xdg_data_home):
+    """The data dir is created 0700 from the start."""
+    session_store.save(SID, "demo", "/tmp", {}, 100.0, 200.0)
+
+    assert _mode(xdg_data_home / "bash-mcp") == 0o700
+
+
+def test_existing_loose_session_db_is_tightened(xdg_data_home):
+    """A sessions.db left at 0644 by an older version gets fixed on touch."""
+    data_dir = xdg_data_home / "bash-mcp"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    db = data_dir / "sessions.db"
+    db.write_bytes(b"")
+    db.chmod(0o644)
+
+    session_store.save(SID, "demo", "/tmp", {}, 100.0, 200.0)
+
+    assert _mode(db) == 0o600
+
+
+def test_session_db_sidecars_are_owner_only(xdg_data_home):
+    """SQLite's -wal/-shm sidecars must not be world-readable either."""
+    data_dir = xdg_data_home / "bash-mcp"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    db = data_dir / "sessions.db"
+    # Put the database in WAL mode so SQLite creates the sidecar files.
+    conn = sqlite3.connect(str(db))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.close()
+
+    with session_store._db() as c:
+        c.execute(
+            "INSERT INTO sessions "
+            "(session_id, name, cwd, env_json, created_at, last_used_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (SID, "demo", "/tmp", "{}", 1.0, 2.0),
+        )
+        wal = db.with_name(db.name + "-wal")
+        shm = db.with_name(db.name + "-shm")
+        assert wal.exists() and shm.exists()
+        assert _mode(wal) == 0o600
+        assert _mode(shm) == 0o600

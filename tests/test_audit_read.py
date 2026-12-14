@@ -7,6 +7,8 @@ gzip opt-in via monkeypatch.setattr(audit, "GZIP_THRESHOLD_BYTES", N).
 from __future__ import annotations
 
 import gzip
+import json
+from pathlib import Path
 
 import pytest
 
@@ -178,3 +180,38 @@ def test_read_handles_corrupted_gz_file(temp_audit_dir, monkeypatch, capsys):
     assert entries == []
     captured = capsys.readouterr()
     assert "could not read" in captured.err or "WARN" in captured.err
+
+
+# --- max_entries clamping ---
+
+
+def test_read_max_entries_is_clamped_to_the_hard_maximum(temp_audit_dir):
+    """A huge max_entries must not pull the whole log into one response."""
+    # Written directly: rotation only happens inside log(), and 6000 real
+    # writes would rotate the entries away before they could be read back.
+    with temp_audit_dir.open("a", encoding="utf-8") as f:
+        for i in range(6000):
+            f.write(json.dumps({"i": i}) + "\n")
+
+    entries = audit.read_backup(0, max_entries=10**9)
+
+    assert len(entries) == 5000
+
+
+def test_read_max_entries_zero_is_clamped_to_one(temp_audit_dir):
+    """max_entries=0 must not disable reading: the floor is one entry."""
+    for i in range(5):
+        audit.log({"i": i})
+
+    entries = audit.read_backup(0, max_entries=0)
+
+    assert len(entries) == 1
+
+
+def test_clamp_max_entries_is_exposed(temp_audit_dir):
+    """The effective limit is discoverable, so a caller can report it."""
+    assert audit.clamp_max_entries(10**9) == 5000
+    assert audit.clamp_max_entries(0) == 1
+    assert audit.clamp_max_entries(-5) == 1
+    assert audit.clamp_max_entries(10) == 10
+    assert audit.clamp_max_entries(1000) == 1000

@@ -180,12 +180,81 @@ def test_load_non_list_allowed_roots_returns_none(tmp_path: Path, capsys) -> Non
     assert "must be a list" in err
 
 
-def test_load_unknown_mode_falls_back_to_default(tmp_path: Path, capsys) -> None:
-    """Unknown mode -> DEFAULT_MODE ("extend") with a warning, not a crash."""
+def test_load_unknown_mode_locks_out(tmp_path: Path, capsys) -> None:
+    """Unknown mode -> LOCKOUT, not the default "extend" (fail closed).
+
+    Behaviour change (v0.8.1): a typo in `mode` used to fall back to
+    DEFAULT_MODE ("extend"), which KEPT the global allowlist ($HOME,
+    /tmp, /home, ...) and silently widened the project. A broken
+    confinement directive is now a lockout — the same semantics as
+    `mode = "replace"` with an empty `allowed_roots`.
+    """
     text = 'mode = "wrong"\nallowed_roots = ["/foo"]\n'
     _write_toml(tmp_path, text)
     proj = load(tmp_path)
     assert proj is not None
-    assert proj.mode == DEFAULT_MODE  # "extend"
+    assert proj.mode == "replace"  # lockout == replace + empty roots
+    assert proj.allowed_roots == ()
     err = capsys.readouterr().err
     assert "not one of" in err
+    assert "lock" in err.lower()
+
+
+# --- fail-CLOSED on an invalid `mode` value (v0.8.1) ---
+#
+# A project config is a CONFINEMENT mechanism: `mode = "replace"` means
+# "the agent may only run here". An unrecognised mode used to fall back
+# to DEFAULT_MODE ("extend"), which KEPT the global roots ($HOME, /tmp,
+# /home, /mnt/c/Users/jesus, /var/tmp) — so a typo like "Replace" turned
+# a sandbox into the user's whole home directory. The safe reading of a
+# broken confinement directive is a LOCKOUT: no cwd is allowed.
+
+
+def test_invalid_mode_locks_out_project(tmp_path: Path) -> None:
+    """An unrecognised mode must not widen the project back to `extend`."""
+    text = 'mode = "Replace"\nallowed_roots = ["/srv/app"]\n'
+    _write_toml(tmp_path, text)
+    roots = effective_allowed_roots(tmp_path, GLOBAL_ROOTS)
+    assert roots == ()  # lockout: not None, and nothing allowed
+    for g in GLOBAL_ROOTS:
+        assert g not in roots
+    assert "/srv/app" not in roots
+
+
+def test_non_string_mode_locks_out_project(tmp_path: Path) -> None:
+    """`mode = 1` (wrong type) is an invalid mode too -> lockout."""
+    text = 'mode = 1\nallowed_roots = ["/srv/app"]\n'
+    _write_toml(tmp_path, text)
+    assert effective_allowed_roots(tmp_path, GLOBAL_ROOTS) == ()
+
+
+def test_invalid_mode_locks_out_even_without_allowed_roots(tmp_path: Path) -> None:
+    """Invalid mode + missing `allowed_roots` still fails closed."""
+    text = 'mode = "nope"\n'
+    _write_toml(tmp_path, text)
+    assert effective_allowed_roots(tmp_path, GLOBAL_ROOTS) == ()
+
+
+def test_invalid_mode_warns_on_stderr(tmp_path: Path, capsys) -> None:
+    """The warning names the offending value and says the project is locked out."""
+    text = 'mode = "Replace"\nallowed_roots = ["/srv/app"]\n'
+    _write_toml(tmp_path, text)
+    load(tmp_path)
+    err = capsys.readouterr().err
+    assert "WARN" in err
+    assert "Replace" in err
+    assert "lock" in err.lower()
+
+
+def test_missing_mode_key_still_defaults_to_extend(tmp_path: Path) -> None:
+    """A TOML without `mode` keeps the default (extend) — not a defect."""
+    text = 'allowed_roots = ["/srv/app"]\n'
+    _write_toml(tmp_path, text)
+    proj = load(tmp_path)
+    assert proj is not None
+    assert proj.mode == DEFAULT_MODE
+    roots = effective_allowed_roots(tmp_path, GLOBAL_ROOTS)
+    assert roots is not None
+    for g in GLOBAL_ROOTS:
+        assert g in roots
+    assert "/srv/app" in roots
