@@ -14,6 +14,20 @@ The first stable release. The public API is frozen for the whole 1.x line
 
 ### Added
 
+- **Published on PyPI.** `bash-mcp` 1.0.0 is available at
+  <https://pypi.org/project/bash-mcp/> as `bash_mcp-1.0.0-py3-none-any.whl`
+  and `bash_mcp-1.0.0.tar.gz`. Publishing uses **trusted publishing**
+  (OIDC): no API token is stored in the repository or on any machine. Both
+  distributions carry PEP 740 attestations, so PyPI displays the provenance
+  of each file.
+- **A publish workflow.** `.github/workflows/publish.yml` builds the sdist
+  and the wheel, validates them with `twine check`, signs them and uploads
+  them on every release. The build job refuses to publish when the tag and
+  the version in `pyproject.toml` disagree, so a misaligned tag fails the
+  job instead of uploading an artifact under the wrong name.
+- **Publishing documentation.** `docs/PUBLISHING.md`: how to register the
+  pending publisher on PyPI and TestPyPI, how the release triggers the
+  upload, and how to read the usual failures.
 - **Bearer-token authentication (always on).** A new module
   `src/bash_mcp/auth.py` owns the token and an ASGI middleware that rejects
   every request without `Authorization: Bearer <token>` (401 + a
