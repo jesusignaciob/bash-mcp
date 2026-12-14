@@ -1,6 +1,6 @@
 [project]
 name = "bash-mcp"
-version = "1.0.1"
+version = "1.0.2"
 description = "MCP server that exposes WSL bash to an AI agent as a structured tool, with a bearer-token protected transport, a server-side safety denylist and stateful sessions."
 readme = "docs/PYPI.md"
 requires-python = ">=3.10"

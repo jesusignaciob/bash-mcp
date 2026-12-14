@@ -115,7 +115,7 @@ def main():
     section("bash_mcp_status")
     # ============================================================
     status = call_tool(sid, "bash_mcp_status")
-    check("version is 1.0.1", status.get("version") == "1.0.1", f"got {status.get('version')}")
+    check("version is 1.0.2", status.get("version") == "1.0.2", f"got {status.get('version')}")
     check("17 tools registered", len(status.get("tools", [])) == 17, f"got {len(status.get('tools', []))}")
     check("tools include bash_mcp_classify", "bash_mcp_classify" in status["tools"])
     check("tools include the v0.11 tools",

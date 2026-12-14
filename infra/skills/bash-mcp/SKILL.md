@@ -154,30 +154,46 @@ A shared env is a named set of variables that several sessions can subscribe to.
 ### HARD denylist — always rejected (cannot be bypassed)
 
 Block-device destruction:
-- `rm -rf /` (except `/tmp`, `/home`, `/Users`)
+- `rm -rf /` (except `/tmp`, `/var/tmp`, `/home`, `/Users`; the exact `/home` or `/Users` root IS refused)
 - `dd of=/dev/{sd,hd,nvme,vd}*`
-- `> /dev/{sd,hd,nvme,vd}*`
+- `> /dev/{sd,hd,nvme,vd}*` (quoted variants too)
 - `tee /dev/{sd,hd,nvme,vd}*`
-- `cat|cp|mv → /dev/{sd,hd,nvme,vd}*` (block device write via file ops)
-- `mkfs /dev/*`
+- `cp|mv|install|ln → /dev/{sd,hd,nvme,vd}*` (v1.0.2; reading FROM a device stays allowed)
+- `mkfs /dev/*`, `mke2fs`, `mkswap`, `mkdosfs`
 
 Process / system destruction:
 - `:(){ :|:& };:` (classic fork bomb) + variants (`:(){ :|& };`, `.(){ .|.& };.`, `bomb(){ bomb|bomb& };bomb`)
 - `find ... -delete`
 - `find ... -exec rm`
-- `chmod -R NNN /` (except `/tmp`, `/home`, `/Users`)
+- `chmod -R NNN /` (except `/tmp`, `/var/tmp`, `/home`, `/Users`)
 
 Unrecoverable deletion:
 - `shred /etc /var /usr /boot /bin /sbin/*`
 
-Supply chain:
-- `curl ... | bash`, `wget ... | bash`
-- `sudo rm`
+Supply chain / indirection:
+- `curl ... | bash`, `wget ... | bash` — or a pipe into ANY interpreter (`python3`, `perl`, `node`, ...), even through a shim (`curl x | env python3`)
+- Inline shell payloads: `bash -c '...'`, `sh -c '...'`, `eval '...'`, `env -S`, `watch '<cmd>'`
+- `ssh host '<command>'` — a remote payload is uninspectable (v1.0.2; `ssh host` without a command is fine)
+
+Command wrappers (v1.0.2) — the wrapper is peeled and the real command is inspected:
+- destructive commands behind `env`, `nice`, `nohup`, `timeout`, `stdbuf`, `setsid`, `command`, `exec`, `time`, `ionice`, `taskset`, `chrt`, `flock` are refused exactly like the bare command (e.g. `env rm -fr /`)
+
+Command substitution (v1.0.2):
+- `$(...)` and backtick payloads are classified recursively (also inside double quotes): `echo $(rm -fr /)` is refused like `rm -fr /`
+
+Privilege escalation (v1.0.2):
+- `sudo`, `doas`, `pkexec`, `runuser`, `su`, `sg` — any form
+
+Windows interop (v1.0.2):
+- any `*.exe` binary and `wsl` — interop runs as the WINDOWS user, outside this denylist. Use the WSL equivalents (`git`, `pwsh` scripts stay in WSL, etc.). `wslpath` is allowed.
+
+Power state (v1.0.2):
+- `reboot`, `shutdown`, `poweroff`, `halt`, `telinit`, `init 0|6`
+- `systemctl poweroff|reboot|halt|suspend|hibernate|kexec`
 
 ### SOFT denylist — requires `dangerous=true`
 
 Privilege / process:
-- `sudo` (any)
 - `kill -9`, `kill -SIGKILL`
 - `systemctl stop|disable|mask`
 
@@ -200,17 +216,22 @@ Package install (v0.0–v0.3):
 Destructive sync (v0.4):
 - `rsync --delete`
 
+User / scheduling (v1.0.2):
+- `crontab -r`
+- `useradd|userdel|usermod|passwd|groupadd|groupdel`
+
 If you intend one of these, **call `bash_run_command` with `dangerous: true`** explicitly.
 
 ### Operational notes
 
-- All calls are audit-logged to `~/.local/share/bash-mcp/audit.jsonl` (JSONL).
+- All calls are audit-logged to `~/.local/share/bash-mcp/audit.jsonl` (JSONL). Each entry carries a `chain` field (tamper-evident since v1.0.2); verify offline with `python3 infra/scripts/verify_audit.py`.
 - Audit log rotates at 25 MB (5 backups): `audit.jsonl.{1..5}`. Configurable via `BASH_MCP_AUDIT_MAX_BYTES` / `BASH_MCP_AUDIT_BACKUP_COUNT`.
 - Max 8 concurrent subprocesses; excess calls queue. Configurable via `BASH_MCP_MAX_CONCURRENT`.
 - Env values are NOT logged (only env keys).
 - v0.6 sessions: per-session env dict is capped at 256 vars (configurable via `BASH_MCP_SESSION_MAX_ENV_VARS`). Sessions are process-lifetime — a restart wipes them. Caller must `bash_mcp_session_destroy` to free memory.
 - v0.7 session auto-TTL (opt-in): set `BASH_MCP_SESSION_IDLE_TIMEOUT_S` to enable. A daemon janitor evicts sessions whose `last_used_at` is older than the timeout. Each eviction is audited as `tool="bash_mcp_session_destroy" reason="idle_ttl_expired"`. Sweep interval is `max(5, min(300, timeout // 4))` seconds. Default 0 = disabled (preserves v0.6 contract).
 - v0.10 audit gzip-on-rotation: after rotation, any backup larger than `BASH_MCP_AUDIT_GZIP_THRESHOLD_BYTES` is gzipped to `.jsonl.N.gz` (one-way; use `zcat` to inspect). Default 1 MiB = enabled; set the env var to `0` for plaintext-only rotation. `bash_mcp_audit_read` reads both variants transparently.
+- v1.0.2 fail-closed audit (opt-in): `BASH_MCP_AUDIT_FAIL_CLOSED=1` makes the server refuse to execute a command when the audit log cannot be written (error code `AUDIT_UNAVAILABLE`). Default off (fail-soft).
 
 ## Common Patterns
 

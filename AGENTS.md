@@ -473,3 +473,85 @@ file is present.
 - `tests/test_auth.py` (13) — token and middleware.
 - `tests/tool_caller.py` — the sync bridge for the async tools.
 - `tests/test_e2e.py` gained the concurrency case.
+
+
+## v1.0.2 (added 2026-12-13)
+
+Security release from a full audit: 27 live bypasses closed, audit
+hardened. Everything below was verified executing BEFORE the fix.
+
+### safety.py (the hard floor)
+
+- **Wrapper peeling** — `env rm -fr /`, `timeout 60 rm -fr /`, `nice`,
+  `nohup`, `stdbuf`, `setsid`, `command`, `exec`, `time`, `ionice`,
+  `taskset`, `chrt`, `flock` are stripped (with their own args understood)
+  before the argv rules run. Escalation (`sudo`, `doas`, `pkexec`,
+  `runuser`, `su`, `sg`) is refused on the RAW leader before peeling.
+- **Substitution recursion** — `$(...)` and backtick bodies (also inside
+  double quotes) are classified recursively to depth 4; strictest wins.
+- **Runtime cd modelling** — top-level `cd X` (after `;`/`&&`/newline)
+  updates the cwd relative targets resolve against. Excluded after `|`,
+  `||`, `&` (subshell or conditional semantics). Unverifiable cd +
+  relative destructive target → REJECT.
+- **Every rm/chmod target is checked** (`_all_targets`): `rm -fr 777 /`
+  used to mask `/` behind a benign first positional.
+- **Block devices**: cp/mv/install/ln with a literal device DESTINATION
+  (last positional, plus `-t` values) → REJECT; `>`/`>>` redirect into a
+  device (quoted variants included) → REJECT. Reading FROM a device stays
+  allowed.
+- **Windows interop** (`*.exe`, `wsl`) → REJECT (operator decision).
+  `wslpath` stays allowed.
+- **Power state** (`reboot`, `shutdown`, `poweroff`, `halt`, `telinit`,
+  `init 0|6`, `systemctl poweroff|reboot|...`) → REJECT. A project script
+  named `init` without a runlevel arg is safe.
+- **`ssh` with a remote payload** (≥2 positionals after value-flags) →
+  REJECT; plain `ssh host` and tunnels stay allowed.
+- **SOFT argv rules exist now**: `_rule_crontab` (crontab -r/--remove) and
+  `_rule_user_admin` return `(text, Class.DANGEROUS)`; the rule protocol
+  accepts tuples. Indices ≥ 1000 = argv rules (unchanged convention).
+- **Exemptions**: `/home` and `/Users` EXACT roots are destructive; their
+  children exempt. `/var/tmp` fully exempt (aligned with the cwd
+  allowlist). Raw-regex lookaheads updated to match.
+- **`||` is not `|`**: the tokeniser emits `||`/`&&` as distinct
+  separators, fixing a live false positive (`curl x || python3`).
+- Known FP pinned deliberately: dangerous-looking text inside single
+  quotes is rejected by the raw net (see test_v102_single_quoted_text...).
+
+### audit.py
+
+- **Hash chain per file** — each entry carries `chain` =
+  sha256(prev_chain + canonical_entry_without_chain)[:16]. The prev chain
+  is re-read from the file tail on EVERY append under an advisory flock
+  (`fcntl`); a memoised in-memory chain forks when two processes append —
+  that bug shipped for ~10 minutes today and left 6 mismatched entries in
+  the production log (dev/e2e window only). Rotation restarts the chain.
+  Verifier: `infra/scripts/verify_audit.py` (offline, handles .gz).
+- **`audit.now_ts()`** — the inline entries used
+  `audit_id.split("-")[0]` for `ts`, which is just the year. Fixed in all
+  13 sites of server.py.
+- **STARTED entries** — every execution writes a pre-exec audit entry, so
+  a crash mid-command leaves a trace and fail-closed can block the spawn.
+- **Fail-closed opt-in** — `BASH_MCP_AUDIT_FAIL_CLOSED=1`: a failed audit
+  write raises `AuditWriteError`; the run tools answer
+  `AUDIT_UNAVAILABLE` before spawning. Post-exec failures flag the
+  response with `audit_write_failed: true` (cannot un-execute). Default
+  fail-soft.
+
+### Test layout
+
+- `tests/test_safety.py` (+147) — v1.0.2 blocks: wrappers, substitution,
+  multi-target, runtime cd, block devices, escalation, ssh, interop,
+  poweroff, user-admin, exempt roots, `||` FP, pipe shims.
+- `tests/test_audit_chain.py` (17) — chain write/verify/tamper, rotation
+  restart, seed from unchained/chained files, the verifier script
+  end-to-end, ts format, fail-closed (pre-exec refusal, post-exec flag),
+  multi-process chaining regression.
+
+### Operation
+
+- Restart after editing safety.py/audit.py:
+  `SCREENDIR=/tmp/screen screen -S bash-mcp -X quit && bash infra/launcher.sh`.
+  Verify with `bash_mcp_status().version`.
+- The 6 CHAIN MISMATCH lines `verify_audit.py` reports on the production
+  log correspond to that dev window; archiving the file
+  (`mv audit.jsonl audit.jsonl.pre-chain-fix`) starts a clean chain.

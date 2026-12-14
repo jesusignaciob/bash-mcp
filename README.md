@@ -315,10 +315,15 @@ Full list lives in `src/bash_mcp/safety.py`. Snapshot:
 
 | Category | Patterns |
 |---|---|
-| Block-device destruction | `dd of=/dev/{sd,hd,nvme,vd}*`; `> /dev/{sd,hd,nvme,vd}*`; `tee /dev/{sd,hd,nvme,vd}*`; `cat\|cp\|mv → /dev/sdX`; `mkfs*`/`mke2fs`/`mkswap` on `/dev/*` |
+| Block-device destruction | `dd of=/dev/{sd,hd,nvme,vd}*`; `> /dev/{sd,hd,nvme,vd}*` (quoted variants too); `tee /dev/{sd,hd,nvme,vd}*`; `cp\|mv\|install\|ln → /dev/sdX`; `mkfs*`/`mke2fs`/`mkswap` on `/dev/*` |
 | Process / system | fork bombs (`:(){ :\|:& };:` + 3 variants); `find ... -delete`; `find ... -exec rm`; `find ... -execdir rm`; `... \| xargs rm`; `chmod -R NNN /` |
-| Unrecoverable delete | `rm -rf` on `/` (except `/tmp`, `/home`, `/Users`), on the user's home, or on any target that expands at run time; `shred /etc /var /usr /boot /bin /sbin/*` |
-| Supply chain / indirection | `curl ... \| bash` (or any pipe into an interpreter); `bash -c '...'`; `eval '...'`; `sudo` (any form) |
+| Unrecoverable delete | `rm -rf` on `/` (except `/tmp`, `/var/tmp`, `/home`, `/Users`), on `/home` or `/Users` exactly, on the user's home, or on any target that expands at run time; `shred /etc /var /usr /boot /bin /sbin/*` |
+| Supply chain / indirection | `curl ... \| bash` (or any pipe into an interpreter, including through a shim like `env`); `bash -c '...'`; `eval '...'`; `env -S`; `watch`; `ssh host 'command'` |
+| Command wrappers (v1.0.2) | destructive commands behind `env`, `nice`, `nohup`, `timeout`, `stdbuf`, `setsid`, `command`, `exec`, `time`, `ionice`, `taskset`, `chrt`, `flock` are inspected after the wrapper is peeled |
+| Command substitution (v1.0.2) | `$(...)` and backtick payloads — also inside double quotes — are classified recursively |
+| Privilege escalation | `sudo`, `doas`, `pkexec`, `runuser`, `su`, `sg` (any form) |
+| Windows interop (v1.0.2) | any `*.exe` binary and `wsl` — WSL interop runs as the Windows user, outside this denylist |
+| Power state (v1.0.2) | `reboot`, `shutdown`, `poweroff`, `halt`, `telinit`, `init 0\|6`, `systemctl poweroff\|reboot\|halt\|suspend\|hibernate\|kexec` |
 
 **SOFT denylist** (requires `dangerous=true`):
 
@@ -329,24 +334,30 @@ Full list lives in `src/bash_mcp/safety.py`. Snapshot:
 | Package removal (v0.4) | `apt remove\|purge\|autoremove`; `pip uninstall`; `npm uninstall\|rm\|remove -g\|--global` |
 | Package install | `pip install`; `npm install -g`; `apt(-get) install` |
 | Destructive sync (v0.4) | `rsync --delete` |
+| User / scheduling (v1.0.2) | `crontab -r`; `useradd\|userdel\|usermod\|passwd\|groupadd\|groupdel` |
 
 Every error response includes `hint` (actionable next step) and `documentation` (path to the skill) — the agent does not need to parse free text to recover.
 
 `cwd` is allowlist-validated: must resolve under `$HOME`, `/tmp`, `/home`, `/mnt/c/Users/jesus`, or `/var/tmp`. Windows-style paths (`C:\foo`) are auto-converted to `/mnt/c/foo`.
 
-Denylist is reviewed quarterly. Last review: **v0.4 (2026-09-12)** — see `safety.py` for full history.
+Denylist is reviewed quarterly. Last review: **v1.0.2 (2026-12-13)** — see `safety.py` for full history.
 
 ### What the denylist does not stop
 
 It is a **guard, not a sandbox**. It refuses the destructive operations it
-knows about, in the server, matched at the argument level. It does not
+knows about, in the server, matched at the argument level — including
+behind command wrappers and inside command substitutions. It does not
 contain a determined agent:
 
 - A script written to disk and then run (`printf '…' > /tmp/x.sh && bash /tmp/x.sh`).
 - An inline payload of a non-shell interpreter (`python3 -c '…'`, `perl -e '…'`).
 - A compiled binary, or anything the agent builds.
+- A target that reaches a block device through a variable (`cp x "$DEV"`) —
+  literal device targets are refused; variable ones cannot be checked.
 - The user's own privileges — the server runs as the WSL user.
 - `/mnt/c`, which the WSL user can write.
+- Dangerous-looking text inside quotes (`echo 'rm -rf /'`) is refused even
+  though it never executes — a known false positive of the raw net.
 
 The bearer token and the loopback bind are what bound the damage: whoever
 reaches the endpoint can run commands as that user, and the denylist is
@@ -360,7 +371,7 @@ All via environment variables. Set them in the `Environment=` lines of `infra/sy
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `FASTMCP_SERVER_HOST` | `0.0.0.0` | Bind address |
+| `FASTMCP_SERVER_HOST` | `127.0.0.1` | Bind address (loopback by default; override only if you know what you are exposing) |
 | `FASTMCP_SERVER_PORT` | `54321` | Bind port (IANA dynamic range) |
 | `BASH_MCP_AUDIT_MAX_BYTES` | `26214400` (25 MB) | Audit log rotation threshold |
 | `BASH_MCP_AUDIT_BACKUP_COUNT` | `5` | Audit log backups kept |
@@ -649,7 +660,7 @@ uv sync
 ### Run locally
 
 ```bash
-uv run python -m bash_mcp.server --transport streamable-http --host 0.0.0.0 --port 54321
+uv run python -m bash_mcp.server --transport streamable-http --host 127.0.0.1 --port 54321
 ```
 
 ### Run tests
@@ -851,7 +862,11 @@ From 1.0.0 the public surface is frozen for the whole 1.x line:
 - **Error codes** are stable: `INVALID_ARGUMENT`, `INVALID_CWD`,
   `SESSION_NOT_FOUND`, `SHARED_ENV_NOT_FOUND`, `FORBIDDEN_COMMAND`,
   `DANGEROUS_COMMAND_REQUIRES_OVERRIDE`, `BASH_NOT_FOUND`,
-  `BACKUP_NOT_FOUND`.
+  `BACKUP_NOT_FOUND`, `AUDIT_UNAVAILABLE`.
+  `AUDIT_UNAVAILABLE` only appears in the opt-in fail-closed audit mode
+  (`BASH_MCP_AUDIT_FAIL_CLOSED=1`), and it takes precedence over
+  `FORBIDDEN_COMMAND` and `DANGEROUS_COMMAND_REQUIRES_OVERRIDE`: a command
+  that cannot be audited is refused before its verdict matters.
 - The **session store schema** and the **audit log format** may gain fields;
   a reader that ignores unknown fields stays compatible.
 

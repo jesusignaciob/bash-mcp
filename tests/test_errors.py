@@ -204,3 +204,120 @@ def test_audit_read_zero_max_entries_is_bounded(temp_audit_log):
 
     assert len(result["entries"]) <= 1
     assert _entry_for(temp_audit_log, result["audit_id"])["args"]["max_entries"] == 1
+
+
+# --- v1.0.2: every tool answers with the documented error envelope ---
+
+
+@pytest.fixture
+def audit_log_ready(monkeypatch, tmp_path):
+    """An isolated, writable audit log with fail-closed mode ON.
+
+    The file is created but NOT locked: a test that needs a session
+    creates it first and locks the log afterwards.
+    """
+    from bash_mcp import audit
+
+    data_dir = tmp_path / "data" / "bash-mcp"
+    data_dir.mkdir(parents=True)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setattr(audit, "_AUDIT_FILE", None)
+    monkeypatch.setattr(audit, "FAIL_CLOSED", True)
+    audit.log({"tool": "setup", "n": 0})
+    log_file = data_dir / "audit.jsonl"
+    yield log_file
+    log_file.chmod(0o600)
+
+
+def _lock(log_file):
+    """Make the audit log impossible to append to."""
+    log_file.chmod(0o400)
+
+
+@pytest.mark.parametrize("tool_name,args", [
+    ("bash_mcp_classify", {"command": "echo hi"}),
+    ("bash_mcp_session_create", {"name": "probe-envelope"}),
+    ("bash_mcp_env_share", {"name": "probe-env", "vars": {"A": "1"}}),
+    ("bash_mcp_audit_read", {"backup_index": 0}),
+])
+def test_tools_answer_with_the_error_envelope_when_the_audit_fails(
+    audit_log_ready, tool_name, args
+):
+    """A failed audit write must not leak an exception to the client.
+
+    The documented contract is the `{error: {code, message, hint,
+    documentation, ...}}` envelope; a raw AuditWriteError broke it.
+    """
+    from tests.tool_caller import tool_fn
+
+    from bash_mcp import sessions
+
+    before = {entry["session_id"] for entry in sessions.list_active()}
+
+    _lock(audit_log_ready)
+    result = tool_fn(tool_name)(**args)
+
+    assert "error" in result, f"{tool_name} should answer with an error: {result}"
+    assert result["error"]["code"] == "AUDIT_UNAVAILABLE", result
+    assert result["error"]["message"]
+    assert result["error"]["hint"]
+    # The audit_id sits at the TOP level of the envelope, like every other
+    # error response in this API.
+    assert result["audit_id"]
+
+    # Do not leak a session into the shared registry: a later test asserts
+    # that the registry is empty. `session_create` creates the session
+    # BEFORE the audit entry, so the id is not in the error envelope —
+    # compare the registry instead.
+    for entry in sessions.list_active():
+        if entry["session_id"] not in before:
+            sessions.destroy(entry["session_id"])
+
+
+def test_session_tools_answer_with_the_error_envelope(audit_log_ready):
+    """The session tools need a live session, so create one before locking."""
+    from tests.tool_caller import tool_fn
+
+    created = tool_fn("bash_mcp_session_create")(name="probe-session")
+    session_id = created["session_id"]
+
+    _lock(audit_log_ready)
+    result = tool_fn("bash_mcp_session_destroy")(session_id=session_id)
+    assert "error" in result, f"session_destroy should answer with an error: {result}"
+    assert result["error"]["code"] == "AUDIT_UNAVAILABLE", result
+    # The tool already destroyed it before the audit failed; nothing leaks.
+
+
+def test_env_delete_answers_with_the_error_envelope(audit_log_ready):
+    """`env_delete` needs the shared env to exist before it reaches the audit."""
+    from tests.tool_caller import tool_fn
+
+    tool_fn("bash_mcp_env_share")(name="probe-env-del", vars={"A": "1"})
+
+    _lock(audit_log_ready)
+    result = tool_fn("bash_mcp_env_delete")(name="probe-env-del")
+    assert "error" in result, f"env_delete should answer with an error: {result}"
+    assert result["error"]["code"] == "AUDIT_UNAVAILABLE", result
+
+
+def test_session_bind_env_answers_with_the_error_envelope(audit_log_ready):
+    """`session_bind_env` needs a live session, created before locking."""
+    from tests.tool_caller import tool_fn
+
+    created = tool_fn("bash_mcp_session_create")(name="probe-bind")
+    session_id = created["session_id"]
+    # The shared env must exist too: the tool fails earlier with
+    # SHARED_ENV_NOT_FOUND if it does not.
+    tool_fn("bash_mcp_env_share")(name="probe-bind-env", vars={"A": "1"})
+
+    _lock(audit_log_ready)
+    result = tool_fn("bash_mcp_session_bind_env")(
+        session_id=session_id, env_name="probe-bind-env"
+    )
+    assert "error" in result, f"session_bind_env should answer with an error: {result}"
+    assert result["error"]["code"] == "AUDIT_UNAVAILABLE", result
+
+    # Do not leak the session into the shared registry.
+    from bash_mcp import sessions
+
+    sessions.destroy(session_id)

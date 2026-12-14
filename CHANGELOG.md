@@ -7,6 +7,102 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.2] — 2026-12-13
+
+Another security release. A follow-up review verified — by executing the
+classifier — that **27 destructive commands still ran**: command wrappers
+hid them from the argv net, command substitutions hid them from
+everything, a runtime `cd` moved where relative targets landed, and the
+WSL→Windows interop put a whole second operating system outside the model.
+The audit log also gains tamper evidence and a correct timestamp.
+
+### Security
+
+- **Command wrappers are peeled before the rules run.** `env rm -fr /`,
+  `timeout 60 rm -fr /`, `nice rm -r -f /`, `nohup`, `stdbuf`, `setsid`,
+  `command`, `exec`, `time`, `ionice`, `taskset`, `chrt` and `flock` all
+  executed the destructive command behind a harmless-looking prefix.
+  Wrappers are now stripped (with their own arguments understood) and the
+  rules see the real command. `setsid` also used to escape the process
+  group that the timeout kills.
+- **Command substitutions are classified recursively.** `echo $(rm -fr /)`,
+  backtick payloads, `$(...)` inside double quotes and nested substitutions
+  executed unchecked whenever the raw regex did not match the exact
+  spelling. The substitution bodies now go through the same two nets, to a
+  depth of 4.
+- **A top-level `cd` is modelled.** `cd /mnt/c && rm -rf Users` resolved
+  the relative target against the spawn cwd (the home directory) and
+  deleted the Windows user profile. Relative targets now resolve against
+  the directory the command actually cd'd into; an unverifiable `cd`
+  followed by a relative destructive target is refused.
+- **Every target of `rm`/`chmod` is checked.** The rules only looked at the
+  first positional, so `rm -fr 777 /` deleted `~/777` and `/` while the
+  rule saw the benign first target, and `chmod --recursive 777 /` confused
+  the mode with the target.
+- **Block devices are protected from cp/mv/install/ln and quoted
+  redirects.** `cp /etc/fstab /dev/sda`, `mv -f x /dev/sda` and
+  `echo x > '/dev/sda'` (the quote defeated the raw regex) are refused.
+  Reading FROM a device (`cp /dev/sda /tmp/disk.img`) stays allowed.
+- **The escalation family is complete.** `doas`, `pkexec`, `runuser`, `su`
+  and `sg` join `sudo` on the hard floor.
+- **`ssh` with a remote payload is refused.** `ssh host 'rm -fr /'` ran on
+  another host, where this denylist has no say — the same rationale as
+  `bash -c`. `ssh host` (interactive login) and tunnels stay allowed.
+- **Windows interop is refused outright.** WSL can execute `.exe` files as
+  the Windows user: `powershell.exe -enc <b64>` and `cmd.exe /c …` were a
+  second, uninspectable command surface. `*.exe` and `wsl` are now hard
+  rejects (operator decision). `wslpath` stays allowed.
+- **Power-state tools are refused.** `reboot`, `shutdown`, `poweroff`,
+  `halt`, `telinit`, `init 0|6` and `systemctl poweroff|reboot|halt|
+  suspend|hibernate|kexec` were classified SAFE. A project script called
+  `init` without a runlevel argument is not affected.
+- **`crontab -r` and the user-admin family are SOFT.** `crontab -r` wiped
+  the user's whole crontab without root; `useradd`/`userdel`/`usermod`/
+  `passwd`/`groupadd`/`groupdel` now require `dangerous=true`. They are
+  argv-leader rules, not regexes, so `cat ~/crontab -r` is not caught.
+- **`/home` and `/Users` exact roots are destructive.** `rm -rf /home`
+  wiped every home directory while `rm -rf ~` was refused; both are now
+  refused. Their children stay exempt. `/var/tmp` joins `/tmp` as fully
+  exempt, aligned with the cwd allowlist (`rm -rf /var/tmp` used to be
+  refused while `/var/tmp` was an allowed cwd).
+- **`||` is no longer a pipe.** `curl x || python3` was rejected although
+  an OR does not feed python3's stdin — a live false positive now fixed by
+  distinguishing `||`/`&&` from `|`/`&` in the tokeniser.
+
+### Audit
+
+- **The audit log is tamper-evident.** Every entry carries a `chain` field:
+  a hash over the previous entry's chain plus the entry's canonical form.
+  Editing or removing a chained entry **in the middle of the log** breaks
+  every chain after it. Truncating the *tail* cannot be detected: there is
+  no anchor outside the log, so the chain proves the interior was not
+  touched, not that nothing was removed from the end. The
+  chain is per file — a rotation restarts it, so each backup verifies on
+  its own — and the previous chain is re-read from the file's tail under
+  an advisory `flock` on every append, so several processes writing the
+  same log (the server, a test process) chain against each other instead
+  of forking it. `infra/scripts/verify_audit.py` checks the whole log
+  offline (including `.gz` backups). Entries written before 1.0.2 have no
+  chain and are counted as historical.
+- **Timestamps are real again.** Every inline audit entry carried
+  `ts: "2026"` — the code derived it from `audit_id.split("-")[0]`, which
+  is just the year. All entries now carry a full `%Y-%m-%dT%H:%M:%S`.
+- **Executions are audited before they start.** A `STARTED` entry is
+  written before the subprocess spawns, so a crash mid-execution leaves a
+  trace instead of nothing.
+- **Fail-closed mode (opt-in).** With `BASH_MCP_AUDIT_FAIL_CLOSED=1`, a
+  failed audit write refuses to execute: the run tools answer
+  `AUDIT_UNAVAILABLE` before spawning. A failure AFTER the command ran
+  cannot be undone, so the response is flagged with
+  `audit_write_failed: true`. Default remains fail-soft.
+
+### Fixed
+
+- `chmod --recursive` (the long flag) was not recognised by the chmod
+  rule; only `-R` was.
+- The README claimed `FASTMCP_SERVER_HOST` defaulted to `0.0.0.0`; the
+  server has bound `127.0.0.1` since 1.0.0. Corrected.
+
 ## [1.0.1] — 2026-12-13
 
 A security release. The 1.0.0 release shipped a **denylist that was not a

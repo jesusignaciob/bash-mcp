@@ -211,23 +211,54 @@ def _audit_failure(
     A caller that is handed an `audit_id` must be able to find it in the
     log. Before v1.0.1 the rejection paths returned an id that was never
     written, so the attempts that bounced off the allowlist left no trace.
+
+    Best-effort even under fail-closed mode: nothing executed here, so a
+    failed write only goes to stderr.
     """
-    audit.log({
-        "ts": audit_id.split("-")[0] if "-" in audit_id else "",
-        "audit_id": audit_id,
-        "tool": tool,
-        "args": args,
-        "classification": classification,
-        "outcome": "FAILED",
-        "error_code": error_code,
-        "reason": reason,
-        "exit_code": -1,
-        "duration_ms": 0,
-        "stdout_bytes": 0,
-        "stderr_bytes": 0,
-        "timed_out": False,
-        "truncated": False,
-    })
+    try:
+        audit.log({
+            "ts": audit.now_ts(),
+            "audit_id": audit_id,
+            "tool": tool,
+            "args": args,
+            "classification": classification,
+            "outcome": "FAILED",
+            "error_code": error_code,
+            "reason": reason,
+            "exit_code": -1,
+            "duration_ms": 0,
+            "stdout_bytes": 0,
+            "stderr_bytes": 0,
+            "timed_out": False,
+            "truncated": False,
+        })
+    except audit.AuditWriteError as e:
+        print(f"[bash-mcp audit] WARN: failed to write audit log: {e}", file=sys.stderr)
+
+
+def _audit_or_unavailable(audit_id: str, entry: dict) -> dict[str, Any] | None:
+    """Write a PRE-execution audit entry, or return an error envelope.
+
+    With `BASH_MCP_AUDIT_FAIL_CLOSED=1`, an audit write that fails raises
+    `AuditWriteError`; a caller about to EXECUTE something must then refuse
+    to run it unaudited. Returns None when the entry was written and the
+    call may proceed.
+    """
+    try:
+        audit.log(entry)
+        return None
+    except audit.AuditWriteError as e:
+        return make_error_response(
+            code="AUDIT_UNAVAILABLE",
+            message=f"the audit log is not writable ({e}).",
+            hint=(
+                "Fail-closed mode is on (BASH_MCP_AUDIT_FAIL_CLOSED=1): the "
+                "command was NOT executed. Free disk space or fix the audit "
+                "directory permissions, or unset the variable to restore "
+                "fail-soft logging."
+            ),
+            audit_id=audit_id,
+        )
 
 
 @mcp.tool
@@ -272,8 +303,8 @@ def bash_run_command(
     # would really run in.
     cls: Classification = classify(command, cwd=cwd)
     if cls.cls == Class.REJECT:
-        audit.log({
-            "ts": audit_id.split("-")[0] if "-" in audit_id else "",
+        err = _audit_or_unavailable(audit_id, {
+            "ts": audit.now_ts(),
             "audit_id": audit_id,
             "tool": "bash_run_command",
             "args": {"command": command, "cwd": cwd, "timeout_ms": timeout_ms,
@@ -282,6 +313,8 @@ def bash_run_command(
             "outcome": "REJECTED",
             "reason": "matched hard denylist",
         })
+        if err is not None:
+            return err
         return make_error_response(
             code="FORBIDDEN_COMMAND",
             message="Command matches the hard denylist and cannot be executed.",
@@ -297,8 +330,8 @@ def bash_run_command(
         )
 
     if cls.cls == Class.DANGEROUS and not dangerous:
-        audit.log({
-            "ts": audit_id.split("-")[0] if "-" in audit_id else "",
+        err = _audit_or_unavailable(audit_id, {
+            "ts": audit.now_ts(),
             "audit_id": audit_id,
             "tool": "bash_run_command",
             "args": {"command": command, "cwd": cwd, "timeout_ms": timeout_ms,
@@ -307,6 +340,8 @@ def bash_run_command(
             "outcome": "DENIED",
             "reason": "matched soft denylist; dangerous flag not set",
         })
+        if err is not None:
+            return err
         return make_error_response(
             code="DANGEROUS_COMMAND_REQUIRES_OVERRIDE",
             message="Command matches the soft denylist and was not authorized.",
@@ -319,7 +354,21 @@ def bash_run_command(
             classification=cls.to_dict(),
         )
 
-    # Step 2: execute
+    # Step 2: execute. v1.0.2: the execution itself is audited BEFORE it
+    # starts — under fail-closed mode a broken audit log stops the command
+    # here, and a crash mid-execution leaves a STARTED trace instead of
+    # nothing at all.
+    err = _audit_or_unavailable(audit_id, {
+        "ts": audit.now_ts(),
+        "audit_id": audit_id,
+        "tool": "bash_run_command",
+        "args": {"command": command, "cwd": cwd, "timeout_ms": timeout_ms,
+                  "env_keys": sorted((env or {}).keys()), "dangerous": dangerous},
+        "classification": cls.to_dict(),
+        "outcome": "STARTED",
+    })
+    if err is not None:
+        return err
     try:
         result: ExecutionResult = exec_run(
             command=command,
@@ -377,30 +426,37 @@ def bash_run_command(
             audit_id=audit_id,
         )
 
-    # Step 3: audit
-    audit.log_command(
-        tool="bash_run_command",
-        args={
-            "command": command,
-            "cwd": cwd,
-            "timeout_ms": timeout_ms,
-            "env_keys": sorted((env or {}).keys()),
-            "dangerous": dangerous,
-        },
-        classification=cls.to_dict(),
-        exit_code=result.exit_code,
-        duration_ms=result.duration_ms,
-        stdout_bytes=len((result.stdout or "").encode("utf-8")),
-        stderr_bytes=len((result.stderr or "").encode("utf-8")),
-        timed_out=result.timed_out,
-        truncated=result.truncated,
-        audit_id=audit_id,
-    )
+    # Step 3: audit. The command already ran, so a failed write cannot be
+    # undone — under fail-closed the response is flagged instead.
+    try:
+        audit.log_command(
+            tool="bash_run_command",
+            args={
+                "command": command,
+                "cwd": cwd,
+                "timeout_ms": timeout_ms,
+                "env_keys": sorted((env or {}).keys()),
+                "dangerous": dangerous,
+            },
+            classification=cls.to_dict(),
+            exit_code=result.exit_code,
+            duration_ms=result.duration_ms,
+            stdout_bytes=len((result.stdout or "").encode("utf-8")),
+            stderr_bytes=len((result.stderr or "").encode("utf-8")),
+            timed_out=result.timed_out,
+            truncated=result.truncated,
+            audit_id=audit_id,
+        )
+        audit_write_failed = False
+    except audit.AuditWriteError:
+        audit_write_failed = True
 
     # Step 4: return
     payload = result.to_dict()
     payload["classification"] = cls.to_dict()
     payload["audit_id"] = audit_id
+    if audit_write_failed:
+        payload["audit_write_failed"] = True
     if dangerous and cls.cls == Class.DANGEROUS:
         payload["warning"] = "Executed with dangerous=true override"
     return payload
@@ -679,8 +735,8 @@ def bash_mcp_session_fork(
             audit_id=audit_id,
         )
 
-    audit.log({
-        "ts": audit_id.split("-")[0] if "-" in audit_id else "",
+    err = _audit_or_unavailable(audit_id, {
+        "ts": audit.now_ts(),
         "audit_id": audit_id,
         "tool": "bash_mcp_session_fork",
         "args": {
@@ -692,6 +748,8 @@ def bash_mcp_session_fork(
         "outcome": "CREATED",
         "session_id": state.session_id,
     })
+    if err is not None:
+        return err
 
     return {
         "session_id": state.session_id,
@@ -795,14 +853,16 @@ def bash_mcp_env_share(
 
     session_store.save_shared_env(name, merged)
 
-    audit.log({
-        "ts": audit_id.split("-")[0] if "-" in audit_id else "",
+    err = _audit_or_unavailable(audit_id, {
+        "ts": audit.now_ts(),
         "audit_id": audit_id,
         "tool": "bash_mcp_env_share",
         # Keys only, never values: the values may be secrets.
         "args": {"name": name, "keys": sorted(merged.keys())},
         "outcome": "SHARED",
     })
+    if err is not None:
+        return err
 
     return {
         "name": name,
@@ -860,13 +920,15 @@ def bash_mcp_env_delete(name: str) -> dict[str, Any]:
     unbound = session_store.delete_shared_env(name)
     session_unbind_shared_env_name(name)
 
-    audit.log({
-        "ts": audit_id.split("-")[0] if "-" in audit_id else "",
+    err = _audit_or_unavailable(audit_id, {
+        "ts": audit.now_ts(),
         "audit_id": audit_id,
         "tool": "bash_mcp_env_delete",
         "args": {"name": name},
         "outcome": "DELETED",
     })
+    if err is not None:
+        return err
 
     return {
         "ok": True,
@@ -925,14 +987,16 @@ def bash_mcp_session_bind_env(
             audit_id=audit_id,
         )
 
-    audit.log({
-        "ts": audit_id.split("-")[0] if "-" in audit_id else "",
+    err = _audit_or_unavailable(audit_id, {
+        "ts": audit.now_ts(),
         "audit_id": audit_id,
         "tool": "bash_mcp_session_bind_env",
         "args": {"session_id": session_id, "env_name": env_name},
         "outcome": "BOUND" if env_name else "UNBOUND",
         "session_id": session_id,
     })
+    if err is not None:
+        return err
 
     state = session_get(session_id)
     return {
@@ -1000,14 +1064,16 @@ def bash_mcp_classify(command: str) -> dict[str, Any]:
     """
     audit_id = audit.new_audit_id()
     cls: Classification = classify(command)
-    audit.log({
-        "ts": audit_id.split("-")[0] if "-" in audit_id else "",
+    err = _audit_or_unavailable(audit_id, {
+        "ts": audit.now_ts(),
         "audit_id": audit_id,
         "tool": "bash_mcp_classify",
         "args": {"command": command, "command_len": len(command)},
         "classification": cls.to_dict(),
         "outcome": "CLASSIFIED",
     })
+    if err is not None:
+        return err
     return {
         "class": cls.cls.value,
         "matched_pattern": cls.matched_pattern,
@@ -1089,14 +1155,16 @@ def bash_mcp_session_create(
             audit_id=audit_id,
         )
 
-    audit.log({
-        "ts": audit_id.split("-")[0] if "-" in audit_id else "",
+    err = _audit_or_unavailable(audit_id, {
+        "ts": audit.now_ts(),
         "audit_id": audit_id,
         "tool": "bash_mcp_session_create",
         "args": {"name": state.name, "cwd": state.cwd},
         "outcome": "CREATED",
         "session_id": state.session_id,
     })
+    if err is not None:
+        return err
 
     return {
         "session_id": state.session_id,
@@ -1165,8 +1233,8 @@ def bash_mcp_session_run(
     # Step 2: classify (same rules as bash_run_command).
     cls: Classification = classify(command, cwd=session_cwd)
     if cls.cls == Class.REJECT:
-        audit.log({
-            "ts": audit_id.split("-")[0] if "-" in audit_id else "",
+        err = _audit_or_unavailable(audit_id, {
+            "ts": audit.now_ts(),
             "audit_id": audit_id,
             "tool": "bash_mcp_session_run",
             "args": {
@@ -1179,6 +1247,8 @@ def bash_mcp_session_run(
             "outcome": "REJECTED",
             "reason": "matched hard denylist",
         })
+        if err is not None:
+            return err
         return make_error_response(
             code="FORBIDDEN_COMMAND",
             message="Command matches the hard denylist and cannot be executed.",
@@ -1194,8 +1264,8 @@ def bash_mcp_session_run(
         )
 
     if cls.cls == Class.DANGEROUS and not dangerous:
-        audit.log({
-            "ts": audit_id.split("-")[0] if "-" in audit_id else "",
+        err = _audit_or_unavailable(audit_id, {
+            "ts": audit.now_ts(),
             "audit_id": audit_id,
             "tool": "bash_mcp_session_run",
             "args": {
@@ -1208,6 +1278,8 @@ def bash_mcp_session_run(
             "outcome": "DENIED",
             "reason": "matched soft denylist; dangerous flag not set",
         })
+        if err is not None:
+            return err
         return make_error_response(
             code="DANGEROUS_COMMAND_REQUIRES_OVERRIDE",
             message="Command matches the soft denylist and was not authorized.",
@@ -1227,6 +1299,23 @@ def bash_mcp_session_run(
     full_env.update(session_env)
 
     # Step 4: execute via executor.run (which already wraps concurrency.slot()).
+    # v1.0.2: the execution is audited BEFORE it starts — under fail-closed
+    # mode a broken audit log stops the command here (see bash_run_command).
+    err = _audit_or_unavailable(audit_id, {
+        "ts": audit.now_ts(),
+        "audit_id": audit_id,
+        "tool": "bash_mcp_session_run",
+        "args": {
+            "session_id": session_id,
+            "command": command,
+            "timeout_ms": timeout_ms,
+            "dangerous": dangerous,
+        },
+        "classification": cls.to_dict(),
+        "outcome": "STARTED",
+    })
+    if err is not None:
+        return err
     try:
         result: ExecutionResult = exec_run(
             command=command,
@@ -1292,30 +1381,37 @@ def bash_mcp_session_run(
         latest = session_get(session_id)
 
     # Step 6: audit (same shape as bash_run_command + session_id).
-    audit.log_command(
-        tool="bash_mcp_session_run",
-        args={
-            "session_id": session_id,
-            "command": command,
-            "cwd": session_cwd,
-            "timeout_ms": timeout_ms,
-            "dangerous": dangerous,
-        },
-        classification=cls.to_dict(),
-        exit_code=result.exit_code,
-        duration_ms=result.duration_ms,
-        stdout_bytes=len((result.stdout or "").encode("utf-8")),
-        stderr_bytes=len((result.stderr or "").encode("utf-8")),
-        timed_out=result.timed_out,
-        truncated=result.truncated,
-        audit_id=audit_id,
-    )
+    # The command already ran; a failed write is flagged, not undone.
+    try:
+        audit.log_command(
+            tool="bash_mcp_session_run",
+            args={
+                "session_id": session_id,
+                "command": command,
+                "cwd": session_cwd,
+                "timeout_ms": timeout_ms,
+                "dangerous": dangerous,
+            },
+            classification=cls.to_dict(),
+            exit_code=result.exit_code,
+            duration_ms=result.duration_ms,
+            stdout_bytes=len((result.stdout or "").encode("utf-8")),
+            stderr_bytes=len((result.stderr or "").encode("utf-8")),
+            timed_out=result.timed_out,
+            truncated=result.truncated,
+            audit_id=audit_id,
+        )
+        audit_write_failed = False
+    except audit.AuditWriteError:
+        audit_write_failed = True
 
     # Step 7: return
     payload = result.to_dict()
     payload["classification"] = cls.to_dict()
     payload["audit_id"] = audit_id
     payload["session_id"] = session_id
+    if audit_write_failed:
+        payload["audit_write_failed"] = True
     if latest is not None:
         payload["cwd"] = latest.cwd
         payload["env_keys"] = sorted(latest.env.keys())
@@ -1354,14 +1450,16 @@ def bash_mcp_session_destroy(session_id: str) -> dict[str, Any]:
         )
     freed = session_destroy(session_id)
 
-    audit.log({
-        "ts": audit_id.split("-")[0] if "-" in audit_id else "",
+    err = _audit_or_unavailable(audit_id, {
+        "ts": audit.now_ts(),
         "audit_id": audit_id,
         "tool": "bash_mcp_session_destroy",
         "args": {"session_id": session_id},
         "outcome": "DESTROYED",
         "freed_env_vars": freed,
     })
+    if err is not None:
+        return err
 
     return {
         "ok": True,
@@ -1438,8 +1536,8 @@ def bash_mcp_audit_read(
         backup_index, max_entries=effective_max, tool_filter=tool_filter
     )
     fmt = "gzip" if path.suffix == ".gz" else "plaintext"
-    audit.log({
-        "ts": audit_id.split("-")[0] if "-" in audit_id else "",
+    err = _audit_or_unavailable(audit_id, {
+        "ts": audit.now_ts(),
         "audit_id": audit_id,
         "tool": "bash_mcp_audit_read",
         "args": {
@@ -1451,6 +1549,8 @@ def bash_mcp_audit_read(
         "format": fmt,
         "returned": len(entries),
     })
+    if err is not None:
+        return err
     return {
         "backup_index": backup_index,
         "path": str(path),

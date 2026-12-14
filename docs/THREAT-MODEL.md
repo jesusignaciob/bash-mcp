@@ -79,7 +79,7 @@ with an AI in the loop** — the highest-value target on the machine.
 |---|---|---|
 | A caller changes the command that gets executed | The denylist is applied server-side to every command and is analysed at the argument level, so the order or the spelling of a flag does not matter | The agent can still run any command the denylist does not match. The denylist is a blacklist — it is a floor, not a sandbox. See §8 for what it does not stop. |
 | A caller edits the session store | The store lives in the user's data directory | Any same-user process can edit the SQLite file. Accepted (same reasoning as above) |
-| A caller edits the audit log to hide what happened | The log is append-only by convention | **No integrity protection**: no hash chain, no signature, no remote shipping. An attacker with write access can rewrite history. Mitigation today is only file permissions. Recommended next: ship the log (Loki/CloudWatch) so a copy exists outside the host. |
+| A caller edits the audit log to hide what happened | The log is append-only by convention; since v1.0.2 every entry carries a hash chain over the previous one, verified with `infra/scripts/verify_audit.py` | **Still a local record.** An attacker with write access can rewrite the whole file from scratch, and truncating the tail is not detected: the chain shows *interior* edits, not a rewritten file. Remote shipping (Loki/CloudWatch) remains the real repudiation defence. |
 | A caller tampers with the bearer token file | 0600 permissions; the token is regenerated only when absent | A same-user process can replace the token and capture the next client connection that trusts it |
 
 ### R — Repudiation
@@ -135,19 +135,23 @@ with an AI in the loop** — the highest-value target on the machine.
 ## 8. What the denylist does not stop
 
 The denylist is a **guard against destructive commands**, not a sandbox. It
-is applied in the server, it is analysed at the argument level, and it
-refuses the operations it knows about however they are spelled. It is not
-a containment boundary, and the following are **not mitigated**:
+is applied in the server, it is analysed at the argument level (with
+command wrappers peeled and command substitutions classified
+recursively), and it refuses the operations it knows about however they
+are spelled. It is not a containment boundary, and the following are
+**not mitigated**:
 
 | Route | Why it gets through |
 |---|---|
 | A script written to disk and then run (`printf '…' > /tmp/x.sh && bash /tmp/x.sh`) | The payload is in a file, not in the command line. Blocking every interpreter would break the tool's purpose, so script files stay allowed |
 | An inline payload of an interpreter that is not a shell (`python3 -c '…'`, `perl -e '…'`, `node -e '…'`) | Only the shell family is refused an inline payload, because the shell is the language the tool already speaks. The others are arbitrary code either way |
 | A compiled binary, or anything the agent builds | Not on the list, and no denylist can enumerate it |
-| `PATH` and the environment the agent can change | The command inherits the server's environment; the agent can also set `env` per call |
-| `/mnt/c` | Writable by the WSL user. This is the widest blast radius of the whole thing |
-| The user's own privileges | The server runs as the WSL user. `sudo` is refused, but the user can start a root shell outside bash-mcp |
-| The audit log's integrity | It is a record, not an attestation. Anyone with write access can rewrite it |
+| A device target behind a variable (`cp x "$DEV"`) | Literal device targets are refused; a variable cannot be resolved at classification time |
+| Dangerous-looking text inside quotes (`echo 'rm -rf /'`) | The raw regex net has no quote model — it refuses text that would never execute. A false positive in the safe direction, kept deliberately |
+| `PATH` and the environment the agent can change | The command inherits the server's environment; the agent can also set `env` per call. A `BASH_ENV` pointing at a written script is persistence the denylist cannot see |
+| `/mnt/c` | Writable by the WSL user. This is the widest blast radius of the whole thing. (Direct `rm -rf` under `/mnt/c` IS refused; arbitrary writes are not) |
+| The user's own privileges | The server runs as the WSL user. `sudo`/`doas`/`su` are refused, but the user can start a root shell outside bash-mcp |
+| The audit log's integrity | Since v1.0.2 the log is **tamper-evident** (per-file hash chain, `infra/scripts/verify_audit.py`), but it is still a local record: anyone with write access can rewrite the whole file from scratch. Remote shipping (§7.1) remains the real repudiation defence |
 | `/tmp/bash-mcp` dumps | They hold command output. They are `0600` in a `0700` directory, capped and purged, but they are still files on disk |
 
 **What actually bounds the damage** is the bearer token and the loopback
@@ -164,3 +168,4 @@ separate unprivileged user, or a read-only token that cannot call
 |---|---|
 | 2026-12-13 | First version, written for the 1.0.0 release. |
 | 2026-12-13 | Updated for 1.0.1: the hard floor is now analysed at the argument level, `sudo` moved to it, and §8 states what it does not stop. |
+| 2026-12-13 | Updated for 1.0.2: command wrappers peeled, substitutions classified recursively, runtime `cd` modelled, every rm/chmod target checked, block-device writes via cp/mv/install/ln and quoted redirects refused, escalation family completed (`doas`/`pkexec`/`runuser`/`su`/`sg`), `ssh` payloads refused, Windows interop (`*.exe`, `wsl`) refused, power-state tools refused, `crontab -r` and user-admin tools added as SOFT, `||` no longer mistaken for a pipe. Audit log gains a tamper-evident per-file hash chain, full timestamps, a `STARTED` entry before execution, and an opt-in fail-closed mode (`BASH_MCP_AUDIT_FAIL_CLOSED=1`). §8 rewritten for the remaining residual risks. |
